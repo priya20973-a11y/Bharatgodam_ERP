@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import { calculatePerMonthRent, calculateDailyRateRent } from '@/lib/utils/cold-rent-calculator';
 import { calculateStorageCharge, validateQuantityAndPricing } from '@/lib/utils/cold-unit-conversion';
 import { logColdActivity } from '@/lib/cold-logger';
+import { calculateRemainingInwardStock } from '@/lib/utils/cold-naming';
 export async function getColdTransactionFilters() {
   await connectToDatabase();
   const session = await requireSession();
@@ -393,27 +394,41 @@ export async function deleteColdTransaction(id: string, type: 'INWARD' | 'OUTWAR
         });
       }
 
+      await ColdOutward.deleteOne({ _id: id });
+
       if (inward) {
-        const restoredKg = (inward.remainingQuantityKg || 0) + (outward.quantityKg || 0);
-        const restoredBags = (inward.remainingBagsCount || 0) + (outward.bagsCount || 0);
-        
-        inward.remainingQuantityKg = Math.min(restoredKg, inward.quantityKg || restoredKg);
-        inward.remainingBagsCount = Math.min(restoredBags, inward.bagsCount || restoredBags);
-        
+        const [remainingOutwards, selfTransfers] = await Promise.all([
+          ColdOutward.find({
+            inwardId: inward._id,
+            remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] },
+            ...tenantFilter,
+          }).lean(),
+          ColdTransfer.find({
+            originalInwardId: inward._id,
+            transferType: { $ne: 'Purchase' },
+            ...tenantFilter,
+          }).lean(),
+        ]);
+
+        const calc = calculateRemainingInwardStock(inward, remainingOutwards, selfTransfers);
+        inward.remainingQuantityKg = Math.min(calc.physicalRemainingKg, inward.quantityKg || calc.physicalRemainingKg);
+        inward.remainingBagsCount = Math.min(calc.physicalRemainingBags, inward.bagsCount || calc.physicalRemainingBags);
+
         if (inward.remainingQuantityKg >= (inward.quantityKg || 0)) {
-           inward.status = 'Active';
+          inward.status = 'Active';
+        } else if (inward.remainingQuantityKg <= 0) {
+          inward.status = 'Completed';
         } else {
-           inward.status = 'Partial';
+          inward.status = 'Partial';
         }
         await inward.save();
       }
-
-      await ColdOutward.deleteOne({ _id: id });
     }
 
     revalidatePath('/cold/transactions-report');
     revalidatePath('/cold/inward');
     revalidatePath('/cold/outward');
+    revalidatePath('/cold/floor-mapping');
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message || 'Failed to delete transaction' };

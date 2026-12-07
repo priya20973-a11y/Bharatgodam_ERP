@@ -319,6 +319,7 @@ export async function getStackDetails(warehouseId: string, chamberName: string, 
       warehouseId,
       chamberName,
       floorNo,
+      floorName: floor.name,
       stackNo,
       totalCapacity,
       capacity: totalCapacity, // Aliased for compatibility

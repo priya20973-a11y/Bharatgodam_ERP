@@ -10,7 +10,10 @@ import { revalidatePath } from 'next/cache';
 import { hasPermission } from '@/lib/permissions';
 import { appendOwnership, getTenantFilter, requireSession, getWarehouseFilter } from '@/lib/ownership';
 import mongoose from 'mongoose';
-import { formatChamberName, formatFloorName } from '@/lib/utils/cold-naming';
+import {
+  isSameColdStack,
+  calculateRemainingInwardStock,
+} from '@/lib/utils/cold-naming';
 import { calculatePerMonthRent, calculateDailyRateRent } from '@/lib/utils/cold-rent-calculator';
 import { calculateStorageCharge, validateQuantityAndPricing } from '@/lib/utils/cold-unit-conversion';
 import { logColdActivity } from '@/lib/cold-logger';
@@ -181,20 +184,10 @@ export async function getAvailableInwardsForClient(clientId: string, isWarehouse
   const session = await requireSession();
   const tenantFilter = getTenantFilter(session);
 
-  let inwardMatch: any;
-  let outwardMatch: any;
-
-  if (isWarehouse) {
-    inwardMatch = { warehouseId: new mongoose.Types.ObjectId(clientId), ...tenantFilter };
-    outwardMatch = { clientId: new mongoose.Types.ObjectId(clientId), clientModel: 'ColdWarehouse', ...tenantFilter };
-  } else {
-    inwardMatch = { clientId: new mongoose.Types.ObjectId(clientId), ...tenantFilter };
-    outwardMatch = { 
-      clientId: new mongoose.Types.ObjectId(clientId), 
-      $or: [{ clientModel: 'Client' }, { clientModel: { $exists: false } }],
-      ...tenantFilter 
-    };
-  }
+  const clientObjectId = new mongoose.Types.ObjectId(clientId);
+  const inwardMatch = isWarehouse
+    ? { warehouseId: clientObjectId, ...tenantFilter }
+    : { clientId: clientObjectId, ...tenantFilter };
 
   const inwards = await ColdInward.find(inwardMatch)
     .populate('commodityId', 'name type unit siUnit priceCalculationBasedOn')
@@ -202,219 +195,275 @@ export async function getAvailableInwardsForClient(clientId: string, isWarehouse
     .sort({ date: -1, createdAt: -1 })
     .lean();
 
-  const carryOverOutwards = await ColdOutward.find({
-    isCarryOver: true,
-    carryOverClientId: new mongoose.Types.ObjectId(clientId),
-    ...tenantFilter
-  }).populate({
-    path: 'inwardId',
-    populate: [
-      { path: 'commodityId', select: 'name type unit siUnit priceCalculationBasedOn' },
-      { path: 'warehouseId' }
-    ]
-  }).lean();
+  if (!inwards || inwards.length === 0) {
+    return [];
+  }
 
-  const carryOverInwardMap = new Map();
-  carryOverOutwards.forEach((co: any) => {
-    if (!co.inwardId) return;
-    const invId = co.inwardId._id.toString();
-    if (!carryOverInwardMap.has(invId)) {
-      carryOverInwardMap.set(invId, {
-        ...co.inwardId,
-        stackAllocations: []
-      });
-    }
-    const inv = carryOverInwardMap.get(invId);
-    inv.stackAllocations.push({
-        chamberName: co.chamberName,
-        chamberNo: co.chamberNo,
-        floorNo: co.floorNo,
-        stackNo: co.stackNo,
-        allocatedWeight: co.quantityKg,
-        bagsCount: co.bagsCount,
-        stockType: isWarehouse ? 'Purchase' : undefined
-    });
-  });
+  const inwardIds = inwards.map((i: any) => i._id);
+  const Pledge = mongoose.models.Pledge || (await import('@/lib/models/Pledge')).default;
 
-  carryOverInwardMap.forEach((inv, invId) => {
-    const existing = inwards.find((i: any) => i._id.toString() === invId);
-    if (existing) {
-      existing.stackAllocations.push(...inv.stackAllocations);
-    } else {
-      inwards.push(inv);
-    }
-  });
-
-  const outwards = await ColdOutward.aggregate([
-    { $match: outwardMatch },
-    { $group: { 
-        _id: { inwardId: '$inwardId', chamberName: '$chamberName', chamberNo: '$chamberNo', floorNo: '$floorNo', stackNo: '$stackNo' }, 
-        totalOutward: { $sum: '$quantityKg' }
-      } 
-    }
+  const [outwards, transfers, activePledges] = await Promise.all([
+    ColdOutward.find({
+      inwardId: { $in: inwardIds },
+      remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] },
+      ...tenantFilter,
+    }).lean(),
+    ColdTransfer.find({
+      $or: [
+        { originalInwardId: { $in: inwardIds }, transferType: { $ne: 'Purchase' } },
+        { newInwardId: { $in: inwardIds }, toClientId: clientObjectId },
+      ],
+      ...tenantFilter,
+    })
+      .populate('originalInwardId', 'receiptNumber lotNo')
+      .lean(),
+    Pledge.aggregate([
+      { $match: { clientId: clientObjectId, status: 'ACTIVE' } },
+      { $unwind: '$items' },
+      { $match: { 'items.storageType': 'COLD', 'items.inwardId': { $in: inwardIds } } },
+      { $group: { _id: '$items.inwardId', totalPledged: { $sum: '$items.pledgedQuantity' } } },
+    ]),
   ]);
 
-  const outwardMap = new Map();
-  outwards.forEach(o => {
-    if (o._id.inwardId) {
-      const chamberKey = o._id.chamberName || o._id.chamberNo;
-      const key = `${o._id.inwardId.toString()}_${chamberKey}_${o._id.floorNo}_${o._id.stackNo}`;
-      outwardMap.set(key, { out: o.totalOutward });
-    }
+  const outwardsByInward = new Map<string, any[]>();
+  outwards.forEach((o: any) => {
+    if (!o.inwardId) return;
+    const key = o.inwardId.toString();
+    if (!outwardsByInward.has(key)) outwardsByInward.set(key, []);
+    outwardsByInward.get(key)!.push(o);
   });
 
-  const transfers = await ColdTransfer.find({
-    $or: [
-      { fromClientId: new mongoose.Types.ObjectId(clientId) },
-      { toClientId: new mongoose.Types.ObjectId(clientId) }
-    ],
-    ...tenantFilter
-  }).populate('originalInwardId', 'receiptNumber lotNo').lean();
-
-  const transferMap = new Map();
-  const inwardMetadataMap = new Map();
+  const selfTransfersByInward = new Map<string, any[]>();
+  const inwardMetadataMap = new Map<string, { receiptNumber?: string; lotNo?: string }>();
 
   transfers.forEach((t: any) => {
-    // If client is sender, map for deduction
-    if (t.fromClientId?.toString() === clientId.toString() || t.fromClientId?.toString() === clientId) {
-      if (t.originalInwardId?._id && t.stackAllocations) {
-        t.stackAllocations.forEach((alloc: any) => {
-          const chamberKey = alloc.chamberName || alloc.chamberNo;
-          const key = `${t.originalInwardId._id.toString()}_${chamberKey}_${alloc.floorNo}_${alloc.stackNo}`;
-          const existing = transferMap.get(key) || { transferredQty: 0 };
-          transferMap.set(key, {
-            transferredQty: existing.transferredQty + (alloc.allocatedWeight || 0)
-          });
-        });
-      }
+    if (t.originalInwardId?._id && t.transferType !== 'Purchase') {
+      const origId = t.originalInwardId._id.toString();
+      if (!selfTransfersByInward.has(origId)) selfTransfersByInward.set(origId, []);
+      selfTransfersByInward.get(origId)!.push(t);
     }
-    
-    // If client is receiver, map original LOT and receipt to the new inward
-    if (t.toClientId?.toString() === clientId.toString() || t.toClientId?.toString() === clientId) {
-      if (t.newInwardId && t.originalInwardId) {
-        inwardMetadataMap.set(t.newInwardId.toString(), {
-          receiptNumber: t.originalInwardId.receiptNumber,
-          lotNo: t.originalInwardId.lotNo
-        });
-      }
+
+    if (t.toClientId?.toString() === clientId && t.newInwardId && t.originalInwardId) {
+      inwardMetadataMap.set(t.newInwardId.toString(), {
+        receiptNumber: t.originalInwardId.receiptNumber,
+        lotNo: t.originalInwardId.lotNo,
+      });
     }
   });
 
-  const Pledge = mongoose.models.Pledge || (await import('@/lib/models/Pledge')).default;
-  const activePledges = await Pledge.aggregate([
-    { $match: { clientId: new mongoose.Types.ObjectId(clientId), status: 'ACTIVE' } },
-    { $unwind: '$items' },
-    { $match: { 'items.storageType': 'COLD' } },
-    { $group: { _id: '$items.inwardId', totalPledged: { $sum: '$items.pledgedQuantity' } } }
-  ]);
-  const pledgeMap = new Map();
-  activePledges.forEach(p => pledgeMap.set(p._id.toString(), p.totalPledged));
+  const pledgeMap = new Map<string, number>();
+  activePledges.forEach((p: any) => pledgeMap.set(p._id.toString(), p.totalPledged));
 
-  const availableInwards = inwards.map((inward: any) => {
-    if (!inward.stackAllocations) return null;
-    
-    // Merge duplicate stack allocations to handle legacy data with duplicate stacks
-    const mergedAllocations = new Map();
-    inward.stackAllocations.forEach((alloc: any) => {
-      if (isWarehouse) {
-        if (alloc.stockType !== 'Purchase') return;
-      } else {
-        if (alloc.stockType === 'Purchase') return;
+  const availableInwards = inwards
+    .map((inward: any) => {
+      if (!inward.stackAllocations) return null;
+
+      const invId = inward._id.toString();
+      const rawOutwards = outwardsByInward.get(invId) || [];
+      const relevantOutwards =
+        inward.stockType === 'Both'
+          ? rawOutwards.filter((o: any) =>
+              isWarehouse ? o.clientModel === 'ColdWarehouse' : o.clientModel !== 'ColdWarehouse'
+            )
+          : rawOutwards;
+
+      const selfTransfers = selfTransfersByInward.get(invId) || [];
+      const pledgedQty = pledgeMap.get(invId) || 0;
+
+      const calc = calculateRemainingInwardStock(inward, relevantOutwards, selfTransfers, {
+        isWarehouse,
+        pledgedQty,
+      });
+
+      if (calc.availableQty > 0) {
+        const metadata = inwardMetadataMap.get(invId);
+        return {
+          ...inward,
+          uniqueKey: invId,
+          availableQty: calc.availableQty,
+          availableBags: calc.availableBags,
+          remainingQuantityKg: calc.physicalRemainingKg,
+          remainingBagsCount: calc.physicalRemainingBags,
+          remainingJin: calc.remainingJin,
+          remainingMixed: calc.remainingMixed,
+          pledgedQuantity: pledgedQty,
+          availableAllocations: calc.availableAllocations,
+          receiptNumber: metadata?.receiptNumber || inward.receiptNumber,
+          lotNo: metadata?.lotNo || inward.lotNo,
+        };
       }
 
-      const chamberKey = alloc.chamberName || alloc.chamberNo;
-      const k = `${chamberKey}_${alloc.floorNo}_${alloc.stackNo}`;
-      if (mergedAllocations.has(k)) {
-         const existing = mergedAllocations.get(k);
-         existing.allocatedWeight += (alloc.allocatedWeight || 0);
-         existing.bagsCount += (alloc.bagsCount || 0);
-      } else {
-         mergedAllocations.set(k, {
-           chamberName: alloc.chamberName,
-           chamberNo: alloc.chamberNo,
-           floorNo: alloc.floorNo,
-           stackNo: alloc.stackNo,
-           allocatedWeight: alloc.allocatedWeight || 0,
-           bagsCount: alloc.bagsCount || 0
-         });
-      }
-    });
-    
-    let totalAvailableQty = 0;
-    const availableAllocations: any[] = [];
-    
-    let remainingPledgeToDeduct = pledgeMap.get(inward._id.toString()) || 0;
-
-    Array.from(mergedAllocations.values()).forEach((alloc: any) => {
-      const chamberKey = alloc.chamberName || alloc.chamberNo;
-      const key = `${inward._id.toString()}_${chamberKey}_${alloc.floorNo}_${alloc.stackNo}`;
-      const outData = outwardMap.get(key) || { out: 0 };
-      const transData = transferMap.get(key) || { transferredQty: 0 };
-      
-      let rawAvailableQty = Math.max(0, alloc.allocatedWeight - outData.out - transData.transferredQty);
-      let availableQty = rawAvailableQty;
-      
-      if (remainingPledgeToDeduct > 0) {
-        if (availableQty >= remainingPledgeToDeduct) {
-          availableQty -= remainingPledgeToDeduct;
-          remainingPledgeToDeduct = 0;
-        } else {
-          remainingPledgeToDeduct -= availableQty;
-          availableQty = 0;
-        }
-      }
-      
-      if (availableQty > 0) {
-        totalAvailableQty += availableQty;
-        let finalChamberName = alloc.chamberName;
-        let finalFloorName = formatFloorName(null, alloc.floorNo);
-        let finalStackName = `Stack ${alloc.stackNo}`;
-        
-        if (inward.warehouseId && inward.warehouseId.chambers) {
-          const chamber = inward.warehouseId.chambers.find((c: any) => (c.name || c.chamberNo?.toString()) === (alloc.chamberName || alloc.chamberNo?.toString()));
-          if (chamber) {
-            finalChamberName = chamber.name || finalChamberName;
-            const floor = chamber.floors?.find((f: any) => f.floorNo === alloc.floorNo);
-            if (floor) {
-              finalFloorName = floor.name || finalFloorName;
-              const stack = floor.stacks?.find((s: any) => s.stackNo === alloc.stackNo);
-              if (stack) {
-                finalStackName = stack.name || finalStackName;
-              }
-            }
-          }
-        }
-
-        availableAllocations.push({
-          chamberName: finalChamberName,
-          chamberNo: alloc.chamberNo,
-          floorName: finalFloorName,
-          floorNo: alloc.floorNo,
-          stackName: finalStackName,
-          stackNo: alloc.stackNo,
-          allocatedWeight: alloc.allocatedWeight,
-          bagsCount: alloc.bagsCount,
-          availableQty
-        });
-      }
-    });
-    
-    if (totalAvailableQty > 0) {
-      const metadata = inwardMetadataMap.get(inward._id.toString());
-      return { 
-        ...inward,
-        uniqueKey: inward._id.toString(),
-        availableQty: totalAvailableQty,
-        availableAllocations,
-        receiptNumber: metadata?.receiptNumber || inward.receiptNumber,
-        lotNo: metadata?.lotNo || inward.lotNo
-      };
-    }
-    
-    return null;
-  }).filter(Boolean);
+      return null;
+    })
+    .filter(Boolean);
 
   return JSON.parse(JSON.stringify(availableInwards));
+}
+
+async function validateAndDeductInwardStock(
+  inwardId: string,
+  params: {
+    quantityKg: number;
+    bagsCount: number;
+    chamberName?: string;
+    chamberNo?: number;
+    floorName?: string;
+    floorNo?: number;
+    stackName?: string;
+    stackNo?: number;
+    clientModel?: string;
+  },
+  tenantFilter: any
+): Promise<{ success: true; inward: any } | { success: false; error: string }> {
+  const inward: any = await ColdInward.findById(inwardId);
+  if (!inward) {
+    return { success: false, error: 'Cannot create outward: Inward not found.' };
+  }
+
+  const outwardQuantityKg = Number(params.quantityKg) || 0;
+  const outwardBagsCount = Number(params.bagsCount) || 0;
+
+  if (outwardQuantityKg <= 0 || isNaN(outwardQuantityKg)) {
+    return { success: false, error: 'Cannot create outward: Outward quantity must be a valid number greater than 0.' };
+  }
+
+  if (outwardBagsCount < 0 || isNaN(outwardBagsCount)) {
+    return { success: false, error: 'Cannot create outward: Bags count cannot be negative.' };
+  }
+
+  const Pledge = mongoose.models.Pledge || (await import('@/lib/models/Pledge')).default;
+  const [outwards, selfTransfers, pledgeAgg] = await Promise.all([
+    ColdOutward.find({
+      inwardId: inward._id,
+      remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] },
+      ...tenantFilter,
+    }).lean(),
+    ColdTransfer.find({
+      originalInwardId: inward._id,
+      transferType: { $ne: 'Purchase' },
+      ...tenantFilter,
+    }).lean(),
+    Pledge.aggregate([
+      { $match: { status: 'ACTIVE' } },
+      { $unwind: '$items' },
+      { $match: { 'items.inwardId': inward._id, 'items.storageType': 'COLD' } },
+      { $group: { _id: null, totalPledged: { $sum: '$items.pledgedQuantity' } } },
+    ]),
+  ]);
+
+  const totalPledged = pledgeAgg[0]?.totalPledged || 0;
+  const calc = calculateRemainingInwardStock(inward, outwards, selfTransfers, {
+    pledgedQty: totalPledged,
+  });
+
+  if (calc.physicalRemainingKg <= 0) {
+    if (inward.status !== 'Completed' || inward.remainingQuantityKg !== 0 || inward.remainingBagsCount !== 0) {
+      inward.status = 'Completed';
+      inward.remainingQuantityKg = 0;
+      inward.remainingBagsCount = 0;
+      await inward.save();
+    }
+    return { success: false, error: 'Cannot create outward: Inward is already completed.' };
+  }
+
+  const inwardAvailable = Math.max(0, Math.round((calc.physicalRemainingKg - totalPledged) * 100) / 100);
+  if (outwardQuantityKg > inwardAvailable) {
+    if (totalPledged > 0) {
+      return {
+        success: false,
+        error: `Quantity exceeds available stock. Physical remaining: ${calc.physicalRemainingKg} Kg, Pledged: ${totalPledged} Kg`,
+      };
+    }
+    return {
+      success: false,
+      error: `Quantity exceeds the remaining stock for this specific Inward. Available: ${inwardAvailable} Kg`,
+    };
+  }
+
+  if (outwardBagsCount > 0 && (inward.bagsCount || 0) > 0 && outwardBagsCount > calc.physicalRemainingBags) {
+    return {
+      success: false,
+      error: `Bags count exceeds the remaining stock for this specific Inward. Available: ${calc.physicalRemainingBags} Bags`,
+    };
+  }
+
+  // Stack-level validation so no individual stack can be oversold or doubly deducted
+  if (params.stackNo !== undefined && params.stackNo !== null && inward.stackAllocations?.length > 0) {
+    const stackQuery = {
+      chamberName: params.chamberName,
+      chamberNo: params.chamberNo,
+      floorName: params.floorName,
+      floorNo: params.floorNo,
+      stackName: params.stackName,
+      stackNo: params.stackNo,
+    };
+    const isWarehouseAlloc = params.clientModel === 'ColdWarehouse';
+    const matchingAllocs = inward.stackAllocations.filter((a: any) => {
+      if (inward.stockType === 'Both') {
+        if (isWarehouseAlloc && a.stockType !== 'Purchase') return false;
+        if (!isWarehouseAlloc && a.stockType === 'Purchase') return false;
+      }
+      return isSameColdStack(a, stackQuery);
+    });
+
+    if (matchingAllocs.length > 0) {
+      const allocWeight = matchingAllocs.reduce((sum: number, a: any) => sum + (Number(a.allocatedWeight) || 0), 0);
+      const stackOutWeight = outwards
+        .filter((o: any) => isSameColdStack(o, stackQuery))
+        .reduce((sum: number, o: any) => sum + (Number(o.quantityKg) || 0), 0);
+      let stackTransWeight = 0;
+      selfTransfers.forEach((t: any) => {
+        (t.stackAllocations || []).forEach((ta: any) => {
+          if (isSameColdStack(ta, stackQuery)) stackTransWeight += Number(ta.allocatedWeight) || 0;
+        });
+      });
+      const stackRemaining = Math.max(0, Math.round((allocWeight - stackOutWeight - stackTransWeight) * 100) / 100);
+      if (outwardQuantityKg > stackRemaining) {
+        return {
+          success: false,
+          error: `Quantity exceeds remaining stock for Stack ${params.stackName || params.stackNo}. Available: ${stackRemaining} Kg`,
+        };
+      }
+    }
+  }
+
+  const newRemainingKg = Math.max(0, Math.round((calc.physicalRemainingKg - outwardQuantityKg) * 100) / 100);
+  const newRemainingBags = Math.max(0, calc.physicalRemainingBags - outwardBagsCount);
+  const newStatus = newRemainingKg <= 0 ? 'Completed' : 'Partial';
+
+  // Atomic optimistic update to prevent concurrent devices from overselling
+  const prevRemKg = inward.remainingQuantityKg;
+  const prevRemBags = inward.remainingBagsCount;
+  const concurrencyFilter: any = {
+    _id: inward._id,
+    ...(prevRemKg !== undefined && prevRemKg !== null
+      ? { remainingQuantityKg: prevRemKg }
+      : { remainingQuantityKg: { $in: [null, undefined] } }),
+    ...(prevRemBags !== undefined && prevRemBags !== null
+      ? { remainingBagsCount: prevRemBags }
+      : { remainingBagsCount: { $in: [null, undefined] } }),
+  };
+
+  const updated = await ColdInward.findOneAndUpdate(
+    concurrencyFilter,
+    {
+      $set: {
+        remainingQuantityKg: newRemainingKg,
+        remainingBagsCount: newRemainingBags,
+        status: newStatus,
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    return {
+      success: false,
+      error: 'Stock was updated by another transaction. Please refresh and try again.',
+    };
+  }
+
+  return { success: true, inward: updated };
 }
 
 export async function createColdOutward(data: any) {
@@ -431,57 +480,26 @@ export async function createColdOutward(data: any) {
       return { success: false, error: 'Cannot create outward: Inward ID is required.' };
     }
 
-    let inward: any = null;
-    if (data.inwardId) {
-      inward = await ColdInward.findById(data.inwardId);
-      if (!inward) {
-        return { success: false, error: 'Cannot create outward: Inward not found.' };
-      }
-      
-      const outwards = await ColdOutward.aggregate([
-        { $match: { inwardId: inward._id, isCarryOver: { $ne: true } } },
-        { $group: { _id: null, totalOut: { $sum: '$quantityKg' }, totalBags: { $sum: '$bagsCount' } } }
-      ]);
-      const totalOutward = outwards[0]?.totalOut || 0;
-      const totalOutwardBags = outwards[0]?.totalBags || 0;
-      
-      const physicalRemaining = inward.quantityKg - totalOutward;
-      
-      const Pledge = mongoose.models.Pledge || (await import('@/lib/models/Pledge')).default;
-      const pledgeAgg = await Pledge.aggregate([
-        { $match: { status: 'ACTIVE' } },
-        { $unwind: '$items' },
-        { $match: { 'items.inwardId': inward._id, 'items.storageType': 'COLD' } },
-        { $group: { _id: null, totalPledged: { $sum: '$items.pledgedQuantity' } } }
-      ]);
-      const totalPledged = pledgeAgg[0]?.totalPledged || 0;
+    const deductionResult = await validateAndDeductInwardStock(
+      data.inwardId,
+      {
+        quantityKg: Number(data.quantityKg) || 0,
+        bagsCount: Number(data.bagsCount) || 0,
+        chamberName: data.chamberName,
+        chamberNo: data.chamberNo,
+        floorName: data.floorName,
+        floorNo: data.floorNo,
+        stackName: data.stackName,
+        stackNo: data.stackNo,
+        clientModel: data.clientModel,
+      },
+      getTenantFilter(session)
+    );
 
-      const currentRemaining = physicalRemaining - totalPledged;
-      
-      if (physicalRemaining <= 0) {
-        if (inward.status !== 'Completed') {
-          inward.status = 'Completed';
-          inward.remainingQuantityKg = 0;
-          await inward.save();
-        }
-        return { success: false, error: 'Cannot create outward: Inward is already completed.' };
-      }
-      
-      if (data.quantityKg > currentRemaining) {
-        if (totalPledged > 0) {
-           return { success: false, error: `Quantity exceeds available stock. Physical remaining: ${physicalRemaining} Kg, Pledged: ${totalPledged} Kg` };
-        }
-        return { success: false, error: `Quantity exceeds the remaining stock for this specific Inward. Available: ${currentRemaining} Kg` };
-      }
-      
-      const remainingKg = physicalRemaining - data.quantityKg;
-      const remainingBags = (inward.bagsCount - totalOutwardBags) - data.bagsCount;
-      
-      inward.remainingQuantityKg = Math.max(0, remainingKg);
-      inward.remainingBagsCount = Math.max(0, remainingBags);
-      inward.status = inward.remainingQuantityKg <= 0 ? 'Completed' : 'Partial';
-      await inward.save();
+    if (!deductionResult.success) {
+      return { success: false, error: deductionResult.error };
     }
+    const inward = deductionResult.inward;
 
     let rentRs = 0;
     let rentReason = '';
@@ -667,56 +685,27 @@ export async function createBatchColdOutwards(payload: any) {
         return { success: false, error: 'Cannot create outward: Inward ID is required for all items.' };
       }
 
-      let inward: any = null;
-      if (item.inwardId) {
-        inward = await ColdInward.findById(item.inwardId);
-        if (!inward) {
-          return { success: false, error: 'Cannot create outward: Inward not found.' };
-        }
-        
-        const outwards = await ColdOutward.aggregate([
-          { $match: { inwardId: inward._id, isCarryOver: { $ne: true } } },
-          { $group: { _id: null, totalOut: { $sum: '$quantityKg' }, totalBags: { $sum: '$bagsCount' } } }
-        ]);
-        const totalOutward = outwards[0]?.totalOut || 0;
-        const totalOutwardBags = outwards[0]?.totalBags || 0;
-        
-        const currentRemaining = Math.max(0, inward.quantityKg - totalOutward);
-        const currentRemainingBags = Math.max(0, inward.bagsCount - totalOutwardBags);
-        
-        if (currentRemaining <= 0 && Number(item.quantityKg) > 0) {
-          if (inward.status !== 'Completed') {
-            inward.status = 'Completed';
-            inward.remainingQuantityKg = 0;
-            inward.remainingBagsCount = 0;
-            await inward.save();
-          }
-          return { success: false, error: 'Cannot create outward: Inward is already completed.' };
-        }
-        
-        const outwardQuantityKg = Number(item.quantityKg) || 0;
-        const outwardBagsCount = Number(item.bagsCount) || 0;
-        
-        if (outwardQuantityKg <= 0 || isNaN(outwardQuantityKg)) {
-           return { success: false, error: 'Cannot create outward: Outward quantity must be a valid number greater than 0.' };
-        }
-        
-        if (outwardQuantityKg > currentRemaining) {
-          return { success: false, error: `Quantity exceeds the remaining stock for this specific Inward. Available: ${currentRemaining} Kg` };
-        }
-        
-        const newRemaining = currentRemaining - outwardQuantityKg;
-        const remainingBags = currentRemainingBags - outwardBagsCount;
-        
-        inward.remainingQuantityKg = Math.max(0, newRemaining) || 0;
-        inward.remainingBagsCount = Math.max(0, remainingBags) || 0;
-        inward.status = inward.remainingQuantityKg <= 0 ? 'Completed' : 'Partial';
-        
-        if (isNaN(inward.remainingQuantityKg) || inward.remainingQuantityKg == null) inward.remainingQuantityKg = 0;
-        if (isNaN(inward.remainingBagsCount) || inward.remainingBagsCount == null) inward.remainingBagsCount = 0;
+      const itemClientModel = item.clientModel || payload.clientModel || 'Client';
+      const deductionResult = await validateAndDeductInwardStock(
+        item.inwardId,
+        {
+          quantityKg: Number(item.quantityKg) || 0,
+          bagsCount: Number(item.bagsCount) || 0,
+          chamberName: item.chamberName,
+          chamberNo: item.chamberNo,
+          floorName: item.floorName,
+          floorNo: item.floorNo,
+          stackName: item.stackName,
+          stackNo: item.stackNo,
+          clientModel: itemClientModel,
+        },
+        getTenantFilter(session)
+      );
 
-        await inward.save();
+      if (!deductionResult.success) {
+        return { success: false, error: deductionResult.error };
       }
+      const inward = deductionResult.inward;
 
       let rentRs = 0;
       let rentReason = '';

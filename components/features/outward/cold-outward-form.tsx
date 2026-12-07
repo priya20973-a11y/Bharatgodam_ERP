@@ -254,52 +254,98 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
     setScanningTargetStackKey(null);
   };
 
+  const buildOutwardItemFromInward = (inward: any, verifyStockWithQr: boolean = false) => {
+    const commodity = commodities.find((c: any) => c._id === (inward.commodityId?._id || inward.commodityId));
+    const isGradingFromInward = inward.gradingApplied === true;
+
+    const remainingQtyDb =
+      inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null
+        ? inward.remainingQuantityKg
+        : (inward.quantityKg || 0);
+    const availableQty = inward.availableQty !== undefined ? inward.availableQty : remainingQtyDb;
+
+    const remainingBagsDb =
+      inward.remainingBagsCount !== undefined && inward.remainingBagsCount !== null
+        ? inward.remainingBagsCount
+        : (inward.bagsCount || 0);
+    const availableBags = inward.availableBags !== undefined ? inward.availableBags : remainingBagsDb;
+    const availableJin = inward.remainingJin !== undefined ? inward.remainingJin : (inward.jin || 0);
+    const availableMixed = inward.remainingMixed !== undefined ? inward.remainingMixed : (inward.mixed || 0);
+
+    // Preserve pre-computed remaining allocations from server; only derive from stackAllocations if absent
+    if (!inward.availableAllocations && inward.stackAllocations && inward.stackAllocations.length > 0) {
+      const totalOriginalWeight = inward.stackAllocations.reduce(
+        (s: number, a: any) => s + (Number(a.allocatedWeight) || 0),
+        0
+      );
+      if (totalOriginalWeight > 0 && availableQty < totalOriginalWeight) {
+        const ratio = availableQty / totalOriginalWeight;
+        inward.availableAllocations = inward.stackAllocations.map((alloc: any) => ({
+          ...alloc,
+          availableQty: Number(((Number(alloc.allocatedWeight) || 0) * ratio).toFixed(2)),
+          bagsCount: Math.round((Number(alloc.bagsCount) || 0) * ratio),
+        }));
+      } else {
+        inward.availableAllocations = inward.stackAllocations.map((alloc: any) => ({
+          ...alloc,
+          availableQty: alloc.allocatedWeight,
+          bagsCount: alloc.bagsCount,
+        }));
+      }
+    }
+
+    const initialStackSelections: Record<string, any> = {};
+    if (inward.availableAllocations && inward.availableAllocations.length > 1) {
+      inward.availableAllocations.forEach((alloc: any) => {
+        const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
+        initialStackSelections[allocKey] = {
+          selected: true,
+          outwardWeight: alloc.availableQty,
+          bagsCount: alloc.bagsCount || null,
+          jin: null,
+          mixed: null,
+        };
+      });
+    }
+
+    const inwardId = inward.uniqueKey || inward._id;
+
+    return {
+      inwardId,
+      inward,
+      grade: inward.grade || '',
+      bagsCount: availableBags > 0 ? availableBags : null,
+      jin: availableJin > 0 ? availableJin : null,
+      mixed: availableMixed > 0 ? availableMixed : null,
+      plusMinus: '-',
+      netWeightLoss: null,
+      grossWeight: availableQty || null,
+      emptyWeight: 0,
+      outwardWeight: availableQty || null,
+      gradingApplied: isGradingFromInward,
+      gradingChargeType:
+        isGradingFromInward && inward.gradingChargeType
+          ? inward.gradingChargeType
+          : (commodity?.gradingCharge?.type || 'Per Bag'),
+      gradingRate:
+        isGradingFromInward && inward.gradingRate !== undefined
+          ? inward.gradingRate
+          : (commodity?.gradingCharge?.defaultRate || 0),
+      verifyStockWithQr,
+      verified: false,
+      verifiedStacks: {},
+      verificationError: null,
+      stackSelections: initialStackSelections,
+    };
+  };
+
   const handleQrScanSuccess = async (scannedText: string) => {
     setIsResolvingQr(true);
     try {
       const res = await resolveQRForColdOutward(scannedText);
       if (res.success && res.clientId && res.inward) {
         const inward = res.inward;
-        const commodity = commodities.find((c: any) => c._id === (inward.commodityId?._id || inward.commodityId));
-        const isGradingFromInward = inward.gradingApplied === true;
-
-        const initialStackSelections: Record<string, any> = {};
-        if (inward.availableAllocations && inward.availableAllocations.length > 1) {
-          inward.availableAllocations.forEach((alloc: any) => {
-            const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
-            initialStackSelections[allocKey] = {
-              selected: true,
-              outwardWeight: alloc.availableQty,
-              bagsCount: alloc.bagsCount || null,
-              jin: null,
-              mixed: null
-            };
-          });
-        }
-
-        const inwardId = inward.uniqueKey || inward._id;
-        const remainingQtyDb = inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0);
-
-        const newItem = {
-          inwardId,
-          inward,
-          grade: inward.grade || '',
-          bagsCount: inward.bagsCount || null,
-          jin: inward.jin || null,
-          mixed: inward.mixed || null,
-          plusMinus: '-',
-          netWeightLoss: null,
-          grossWeight: remainingQtyDb || null,
-          emptyWeight: 0,
-          gradingApplied: isGradingFromInward ? true : false,
-          gradingChargeType: isGradingFromInward && inward.gradingChargeType ? inward.gradingChargeType : (commodity?.gradingCharge?.type || 'Per Bag'),
-          gradingRate: isGradingFromInward && inward.gradingRate !== undefined ? inward.gradingRate : (commodity?.gradingCharge?.defaultRate || 0),
-          verifyStockWithQr: true,
-          verified: false,
-          verifiedStacks: {},
-          verificationError: null,
-          stackSelections: initialStackSelections,
-        };
+        const newItem = buildOutwardItemFromInward(inward, true);
 
         if (isCarryOver) {
           if (!clientIds.includes(res.clientId)) {
@@ -484,53 +530,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         }
       }
 
-      const commodity = commodities.find((c: any) => c._id === (inward.commodityId?._id || inward.commodityId));
-      const isGradingFromInward = inward.gradingApplied === true;
-      const remainingQtyDb = inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0);
-
-      const initialStackSelections: Record<string, any> = {};
-      if (inward.stackAllocations && inward.stackAllocations.length > 0) {
-        inward.availableAllocations = inward.stackAllocations.map((alloc: any) => ({
-          ...alloc,
-          availableQty: alloc.allocatedWeight,
-          bagsCount: alloc.bagsCount
-        }));
-
-        if (inward.availableAllocations.length > 1) {
-          inward.availableAllocations.forEach((alloc: any) => {
-            const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
-            initialStackSelections[allocKey] = {
-              selected: true,
-              outwardWeight: alloc.availableQty,
-              bagsCount: alloc.bagsCount || null,
-              jin: null,
-              mixed: null
-            };
-          });
-        }
-      }
-
-      newItems.push({
-        inwardId,
-        inward,
-        grade: inward.grade || '',
-        bagsCount: inward.bagsCount || null,
-        jin: inward.jin || null,
-        mixed: inward.mixed || null,
-        plusMinus: '-',
-        netWeightLoss: null,
-        grossWeight: remainingQtyDb || null,
-        emptyWeight: 0,
-        outwardWeight: remainingQtyDb || null,
-        gradingApplied: isGradingFromInward ? true : false,
-        gradingChargeType: isGradingFromInward && inward.gradingChargeType ? inward.gradingChargeType : (commodity?.gradingCharge?.type || 'Per Bag'),
-        gradingRate: isGradingFromInward && inward.gradingRate !== undefined ? inward.gradingRate : (commodity?.gradingCharge?.defaultRate || 0),
-        verifyStockWithQr: false,
-        verified: false,
-        verifiedStacks: {},
-        verificationError: null,
-        stackSelections: initialStackSelections,
-      });
+      newItems.push(buildOutwardItemFromInward(inward, false));
 
       if (!newAvailableInwards.some((i: any) => (i.uniqueKey || i._id) === inwardId)) {
         newAvailableInwards.unshift(inward);
@@ -575,55 +575,8 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
             inward = await searchColdInwardByLotNo(prefillData.lotNo);
           }
           if (inward) {
-            const commodity = commodities.find((c: any) => c._id === (inward.commodityId?._id || inward.commodityId));
-            const isGradingFromInward = inward.gradingApplied === true;
-
-            const remainingQtyDb = inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0);
-
-            const initialStackSelections: Record<string, any> = {};
-            if (inward.stackAllocations && inward.stackAllocations.length > 0) {
-              inward.availableAllocations = inward.stackAllocations.map((alloc: any) => ({
-                ...alloc,
-                availableQty: alloc.allocatedWeight,
-                bagsCount: alloc.bagsCount
-              }));
-
-              if (inward.availableAllocations.length > 1) {
-                inward.availableAllocations.forEach((alloc: any) => {
-                  const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
-                  initialStackSelections[allocKey] = {
-                    selected: true,
-                    outwardWeight: alloc.availableQty,
-                    bagsCount: alloc.bagsCount || null,
-                    jin: null,
-                    mixed: null
-                  };
-                });
-              }
-            }
-
-            const inwardId = inward.uniqueKey || inward._id;
-
-            const newItem = {
-              inwardId,
-              inward,
-              grade: inward.grade || '',
-              bagsCount: inward.bagsCount || null,
-              jin: inward.jin || null,
-              mixed: inward.mixed || null,
-              plusMinus: '-',
-              netWeightLoss: null,
-              grossWeight: remainingQtyDb || null,
-              emptyWeight: 0,
-              gradingApplied: isGradingFromInward ? true : false,
-              gradingChargeType: isGradingFromInward && inward.gradingChargeType ? inward.gradingChargeType : (commodity?.gradingCharge?.type || 'Per Bag'),
-              gradingRate: isGradingFromInward && inward.gradingRate !== undefined ? inward.gradingRate : (commodity?.gradingCharge?.defaultRate || 0),
-              verifyStockWithQr: false,
-              verified: false,
-              verifiedStacks: {},
-              verificationError: null,
-              stackSelections: initialStackSelections,
-            };
+            const newItem = buildOutwardItemFromInward(inward, false);
+            const inwardId = newItem.inwardId;
 
             if (isCarryOver) {
               const resClientId = inward.clientId?._id || inward.clientId;
@@ -663,48 +616,9 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
       return;
     }
 
-    const commodity = commodities.find(c => c._id === (inward.commodityId?._id || inward.commodityId));
-    const isGradingFromInward = inward.gradingApplied === true;
-    const remainingQtyDb = inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0);
-    const availableQty = inward.availableQty !== undefined ? inward.availableQty : remainingQtyDb;
-
-    const initialStackSelections: Record<string, any> = {};
-    if (inward.availableAllocations && inward.availableAllocations.length > 1) {
-      inward.availableAllocations.forEach((alloc: any) => {
-        const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
-        initialStackSelections[allocKey] = {
-          selected: true,
-          outwardWeight: alloc.availableQty,
-          bagsCount: alloc.bagsCount || null,
-          jin: null,
-          mixed: null
-        };
-      });
-    }
-
     setSelectedItems([
       ...selectedItems,
-      {
-        inwardId,
-        inward,
-        grade: inward.grade || '',
-        bagsCount: inward.bagsCount || null,
-        jin: inward.jin || null,
-        mixed: inward.mixed || null,
-        plusMinus: '-',
-        netWeightLoss: null,
-        grossWeight: availableQty || null,
-        emptyWeight: null,
-        outwardWeight: availableQty || null,
-        gradingApplied: isGradingFromInward ? true : false,
-        gradingChargeType: isGradingFromInward && inward.gradingChargeType ? inward.gradingChargeType : (commodity?.gradingCharge?.type || 'Per Bag'),
-        gradingRate: isGradingFromInward && inward.gradingRate !== undefined ? inward.gradingRate : (commodity?.gradingCharge?.defaultRate || 0),
-        verifyStockWithQr: false,
-        verified: false,
-        verifiedStacks: {},
-        verificationError: null,
-        stackSelections: initialStackSelections,
-      }
+      buildOutwardItemFromInward(inward, false),
     ]);
   };
 
@@ -853,6 +767,15 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
           const deductMixedBags = Number(stackSel?.mixed || 0);
           const deductTotalBags = deductLargeBags + deductSmallBags + deductMixedBags;
 
+          if (
+            deductLargeBags > 0 &&
+            (alloc.originalBagsCount || alloc.bagsCount || 0) > 0 &&
+            deductLargeBags > (alloc.bagsCount || 0)
+          ) {
+            toast.error(`Bags count for Stack ${alloc.stackName || alloc.stackNo} exceeds available bags (${alloc.bagsCount || 0})`);
+            return;
+          }
+
           let calculatedGradingCharge = 0;
           if (item.gradingApplied) {
             calculatedGradingCharge = item.gradingChargeType === 'Per Bag'
@@ -919,6 +842,16 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
           } else {
             toast.error(`Quantity exceeds available stock (${availableQty.toFixed(2)} KG) for inward ${item.inwardId.slice(-4)}`);
           }
+          return;
+        }
+
+        const availableBags = item.inward.availableBags !== undefined
+          ? item.inward.availableBags
+          : (item.inward.remainingBagsCount !== undefined && item.inward.remainingBagsCount !== null
+            ? item.inward.remainingBagsCount
+            : (item.inward.bagsCount || 0));
+        if (Number(item.bagsCount || 0) > 0 && (item.inward.bagsCount || 0) > 0 && Number(item.bagsCount || 0) > availableBags) {
+          toast.error(`Bags count exceeds available stock (${availableBags} bags) for inward ${item.inwardId.slice(-4)}`);
           return;
         }
 
@@ -1205,7 +1138,12 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                     displayedLots.map((inward) => {
                       const itemId = inward.uniqueKey || inward._id;
                       const isSelected = selectedLotIds.includes(itemId);
-                      const availableKg = inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0);
+                      const availableKg = inward.availableQty !== undefined && inward.availableQty !== null
+                        ? inward.availableQty
+                        : (inward.remainingQuantityKg !== undefined && inward.remainingQuantityKg !== null ? inward.remainingQuantityKg : (inward.quantityKg || 0));
+                      const availableBags = inward.availableBags !== undefined && inward.availableBags !== null
+                        ? inward.availableBags
+                        : (inward.remainingBagsCount !== undefined && inward.remainingBagsCount !== null ? inward.remainingBagsCount : (inward.bagsCount || 0));
                       const clientName = inward.clientId?.name || '-';
 
                       return (
@@ -1233,7 +1171,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                                 {inward.lotNo}
                               </span>
                               <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                {formatNumber ? formatNumber(availableKg) : availableKg} KG
+                                {formatNumber ? formatNumber(availableKg) : availableKg} KG | {availableBags} Bags
                               </span>
                             </div>
                             <div className="text-[11px] text-slate-600 mt-0.5 flex flex-wrap items-center gap-x-2">
@@ -1349,7 +1287,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                         className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                       />
                       <span className="text-sm text-slate-700">
-                        LOT: {inw.lotNo || '-'} | Receipt: {inw.receiptNumber || '-'} | {inw.date ? new Date(inw.date).toLocaleDateString('en-GB') : ''} | {inw.commodityId?.name}{inw.commodityId?.type ? `(${inw.commodityId.type})` : ''}{inw.commodityId?.unit ? ` [${inw.commodityId.unit}${inw.commodityId.siUnit ? ` / ${inw.commodityId.siUnit}` : ''}]` : ''} | Avail: {(inw.availableQty !== undefined ? inw.availableQty : (inw.remainingQuantityKg ?? inw.quantityKg)).toFixed(2)} KG
+                        LOT: {inw.lotNo || '-'} | Receipt: {inw.receiptNumber || '-'} | {inw.date ? new Date(inw.date).toLocaleDateString('en-GB') : ''} | {inw.commodityId?.name}{inw.commodityId?.type ? `(${inw.commodityId.type})` : ''}{inw.commodityId?.unit ? ` [${inw.commodityId.unit}${inw.commodityId.siUnit ? ` / ${inw.commodityId.siUnit}` : ''}]` : ''} | Avail: {(inw.availableQty !== undefined ? inw.availableQty : (inw.remainingQuantityKg ?? inw.quantityKg)).toFixed(2)} KG / {(inw.availableBags !== undefined ? inw.availableBags : (inw.remainingBagsCount ?? inw.bagsCount ?? 0))} Bags
                         {(inw.pledgedQuantity || 0) > 0 && (
                           <span className="text-amber-600 font-semibold ml-1.5">[Pledged: {Number(inw.pledgedQuantity).toFixed(2)} KG]</span>
                         )}
@@ -1500,7 +1438,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                 </span>
               )}
               <span className="text-slate-500 font-normal">
-                - {(item.inward.availableAllocations || [{ chamberName: item.inward.chamberName, chamberNo: item.inward.chamberNo, floorName: item.inward.floorName, floorNo: item.inward.floorNo, stackName: item.inward.stackName, stackNo: item.inward.stackNo }]).map((a: any) => formatLocation(a, item.inward._id)).join(', ')} (Available Weight: {(Number(item.inward.availableQty !== undefined ? item.inward.availableQty : remainingQtyDb) || 0).toFixed(2)} KG)
+                - {(item.inward.availableAllocations || [{ chamberName: item.inward.chamberName, chamberNo: item.inward.chamberNo, floorName: item.inward.floorName, floorNo: item.inward.floorNo, stackName: item.inward.stackName, stackNo: item.inward.stackNo }]).map((a: any) => formatLocation(a, item.inward._id)).join(', ')} (Available Weight: {(Number(item.inward.availableQty !== undefined ? item.inward.availableQty : remainingQtyDb) || 0).toFixed(2)} KG | Available Bags: {item.inward.availableBags !== undefined ? item.inward.availableBags : (item.inward.remainingBagsCount ?? item.inward.bagsCount ?? 0)})
               </span>
               {(item.inward.pledgedQuantity || 0) > 0 && (
                 <span className="text-xs bg-amber-50 text-amber-700 px-2 py-0.5 rounded font-semibold border border-amber-200">

@@ -393,11 +393,46 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
                 </div>
               ) : formatNumber(w.stackNo);
               
-              const displayLotNo = w.isBatch && w.items && w.items.length > 1 ? (
-                <div className="flex flex-col gap-1">
-                  {w.items.map((item: any, i: number) => <div key={item._id || i}>{item.lotNo || item.inwardId?.lotNo || '-'}</div>)}
-                </div>
-              ) : (w.lotNo || w.inwardId?.lotNo || '-');
+              const displayLotNo = (() => {
+                if (w.isBatch && w.items && w.items.length > 1) {
+                  const lotGroups: Array<{ lotVal: string; count: number }> = [];
+                  w.items.forEach((item: any) => {
+                    const lotVal = String(item.lotNo || item.inwardId?.lotNo || '-');
+                    const prev = lotGroups[lotGroups.length - 1];
+                    if (prev && prev.lotVal === lotVal) {
+                      prev.count += 1;
+                    } else {
+                      lotGroups.push({ lotVal, count: 1 });
+                    }
+                  });
+
+                  if (lotGroups.length === 1) {
+                    return lotGroups[0].lotVal;
+                  }
+
+                  const seenLots = new Set<string>();
+                  return (
+                    <div className="flex flex-col gap-1">
+                      {lotGroups.map((group, idx) => {
+                        const isFirst = !seenLots.has(group.lotVal);
+                        if (isFirst) seenLots.add(group.lotVal);
+                        return (
+                          <div
+                            key={`${group.lotVal}-${idx}`}
+                            className="flex items-center"
+                            style={{
+                              minHeight: `calc(${group.count} * 1.25rem + ${Math.max(0, group.count - 1) * 0.25}rem)`,
+                            }}
+                          >
+                            {isFirst ? group.lotVal : <span className="invisible select-none" aria-hidden="true">-</span>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                }
+                return w.lotNo || w.inwardId?.lotNo || '-';
+              })();
 
               const displayGrade = (w.isBatch && !sameGrade) ? t('outward.mixedMulti') : (
                 <>

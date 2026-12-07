@@ -16,7 +16,7 @@ interface StackData {
 }
 
 export default function PrintFloorGrid({ floorData }: { floorData: any }) {
-  const { warehouseId, chamberNo, chamberName, floorNo, stackLayout, gridRows, gridCols, customLayout, noOfStacks, stacks } = floorData;
+  const { warehouseId, chamberNo, chamberName, floorNo, floorName, stackLayout, gridRows, gridCols, customLayout, noOfStacks, stacks } = floorData;
 
   const [dateStr, setDateStr] = useState('');
 
@@ -138,7 +138,7 @@ export default function PrintFloorGrid({ floorData }: { floorData: any }) {
           <div>
             <h1 className="text-2xl font-bold">Floor Layout</h1>
             <p className="text-sm text-slate-600 mt-1">
-              Chamber: {chamberName || chamberNo} | Floor: {floorNo}
+              Chamber: {chamberName || chamberNo} | Floor: {floorName || floorNo}
             </p>
             <p className="text-xs text-slate-500 mt-1">Date: {dateStr}</p>
           </div>

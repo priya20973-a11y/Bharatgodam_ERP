@@ -37,7 +37,7 @@ export default async function StackDetailsPage({ params }: { params: Promise<{ w
           </h1>
           <p className="text-slate-500 mt-1 flex items-center">
             <MapPinIcon className="w-4 h-4 mr-1" />
-            {data.warehouseName} / {data.chamberName} / Floor {data.floorNo} / Stack {data.stackNo}
+            {data.warehouseName} / {data.chamberName} / {data.floorName || `Floor ${data.floorNo}`} / Stack {data.stackNo}
           </p>
         </div>
         

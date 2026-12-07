@@ -56,6 +56,29 @@ export async function getColdWarehouses(options?: { includeInactive?: boolean })
   })));
 }
 
+function validateUniqueFloorNames(
+  chambers: Array<{ name?: string; chamberNo?: number; floors?: Array<{ name?: string; floorNo?: number }> }>
+): string | null {
+  for (let cIdx = 0; cIdx < chambers.length; cIdx++) {
+    const chamber = chambers[cIdx];
+    const seenFloorNames = new Set<string>();
+    const floors = chamber.floors || [];
+
+    for (let fIdx = 0; fIdx < floors.length; fIdx++) {
+      const floorName = (floors[fIdx]?.name || '').trim();
+      if (!floorName) continue;
+
+      const normalized = floorName.toLowerCase();
+      if (seenFloorNames.has(normalized)) {
+        const chamberLabel = chamber.name || `Chamber ${chamber.chamberNo || cIdx + 1}`;
+        return `Duplicate floor name "${floorName}" in ${chamberLabel}. Floor names must be unique within the same chamber.`;
+      }
+      seenFloorNames.add(normalized);
+    }
+  }
+  return null;
+}
+
 export async function createColdWarehouse(data: {
   name: string;
   address: string;
@@ -210,6 +233,11 @@ export async function createColdWarehouse(data: {
       });
     }
 
+    const floorNameError = validateUniqueFloorNames(chambers);
+    if (floorNameError) {
+      return { success: false, error: floorNameError };
+    }
+
     const warehouse = await ColdWarehouse.create(appendOwnership({
       ...data,
       noOfFloors: sameFloors ? data.noOfFloors : maxFloorsCount,
@@ -253,6 +281,8 @@ export async function updateColdWarehouse(id: string, data: Partial<{
   sameStackLayoutPerFloor?: boolean;
   chambers: any[];
   floorNames: string[];
+  chamberCustomNames?: Record<number, string>;
+  floorCustomNames?: Record<string, string>;
   bufferCapacity?: number;
   stackCapacity?: number;
   customStackCapacities?: Record<string, number>;
@@ -353,19 +383,35 @@ export async function updateColdWarehouse(id: string, data: Partial<{
       warehouse.markModified('receiptConfig');
     }
     if (data.bufferCapacity !== undefined) warehouse.bufferCapacity = data.bufferCapacity;
-    if (data.chambers && Array.isArray(data.chambers)) {
+    if ((data.chambers && Array.isArray(data.chambers)) || data.floorCustomNames || (data.floorNames && Array.isArray(data.floorNames))) {
       warehouse.chambers.forEach((chamber: any, index: number) => {
-        if (data.chambers?.[index]?.name) {
-          chamber.name = data.chambers[index].name;
+        const cNo = chamber.chamberNo || (index + 1);
+        const incomingChamber = data.chambers?.[index];
+        if (incomingChamber?.name && incomingChamber.name.trim() !== '') {
+          chamber.name = incomingChamber.name.trim();
         }
-        if (data.floorNames && Array.isArray(data.floorNames)) {
-          chamber.floors.forEach((floor: any, fIndex: number) => {
-            if (data.floorNames?.[fIndex]) {
-              floor.name = data.floorNames[fIndex];
-            }
-          });
-        }
+        chamber.floors.forEach((floor: any, fIndex: number) => {
+          const fNo = floor.floorNo || (fIndex + 1);
+          const incomingFloorName = incomingChamber?.floors?.[fIndex]?.name;
+          const customFloorName = data.floorCustomNames?.[`${cNo}-${fNo}`];
+          const legacyFloorName = data.floorNames?.[fIndex];
+
+          if (incomingFloorName !== undefined && String(incomingFloorName).trim() !== '') {
+            floor.name = String(incomingFloorName).trim();
+          } else if (customFloorName !== undefined && String(customFloorName).trim() !== '') {
+            floor.name = String(customFloorName).trim();
+          } else if (legacyFloorName !== undefined && String(legacyFloorName).trim() !== '') {
+            floor.name = String(legacyFloorName).trim();
+          }
+        });
       });
+
+      const floorNameError = validateUniqueFloorNames(warehouse.chambers);
+      if (floorNameError) {
+        return { success: false, error: floorNameError };
+      }
+
+      warehouse.markModified('chambers');
     }
 
     if (data.stackCapacity !== undefined) warehouse.stackCapacity = data.stackCapacity;
@@ -449,7 +495,12 @@ export async function updateColdWarehouse(id: string, data: Partial<{
       sessionFallback: session
     });
 
-    revalidatePath('/cold/dashboard/warehouses');
+    revalidatePath('/cold/warehouses');
+    revalidatePath('/cold/floor-mapping');
+    revalidatePath('/cold/inward');
+    revalidatePath('/cold/outward');
+    revalidatePath('/cold/stock-shifting');
+    revalidatePath('/dashboard/warehouses');
     return { success: true };
   } catch (error: any) {
     return { success: false, error: error.message };

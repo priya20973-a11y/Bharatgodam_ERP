@@ -15,28 +15,7 @@ import { appendOwnership, getTenantFilter, requireSession, getWarehouseFilter } 
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { logColdActivity } from '@/lib/cold-logger';
-
-function isSameStack(a: any, b: any): boolean {
-  if (!a || !b) return false;
-  const cA = a.chamberNo ?? a.chamberName;
-  const cB = b.chamberNo ?? b.chamberName;
-  if (cA !== undefined && cA !== null && cB !== undefined && cB !== null) {
-    if (String(cA).replace(/^Chamber\s+/i, '').trim() !== String(cB).replace(/^Chamber\s+/i, '').trim()) return false;
-  }
-  const fA = a.floorNo ?? a.floorName;
-  const fB = b.floorNo ?? b.floorName;
-  if (fA !== undefined && fA !== null && fB !== undefined && fB !== null) {
-    if (String(fA).trim() !== String(fB).trim()) return false;
-  }
-  const sA = a.stackNo ?? a.stackName;
-  const sB = b.stackNo ?? b.stackName;
-  if (sA !== undefined && sA !== null && sB !== undefined && sB !== null) {
-    if (String(sA).trim() !== String(sB).trim()) return false;
-  } else {
-    return false;
-  }
-  return true;
-}
+import { isSameColdStack, calculateRemainingInwardStock } from '@/lib/utils/cold-naming';
 
 export async function getColdInwards(options?: {
   page?: number;
@@ -157,7 +136,7 @@ export async function getColdInwards(options?: {
         let transferredBags = 0;
 
         regularOutwards.forEach((out: any) => {
-          if (isSameStack(out, alloc)) {
+          if (isSameColdStack(out, alloc)) {
             outwardedWeight += (Number(out.quantityKg) || 0);
             outwardedBags += (Number(out.bagsCount) || 0);
           }
@@ -165,7 +144,7 @@ export async function getColdInwards(options?: {
 
         transfersForOwnership.forEach((t: any) => {
           (t.stackAllocations || []).forEach((s: any) => {
-            if (isSameStack(s, alloc)) {
+            if (isSameColdStack(s, alloc)) {
               transferredWeight += (Number(s.allocatedWeight) || 0);
               transferredBags += (Number(s.bagsCount) || 0);
             }
@@ -214,137 +193,144 @@ export async function checkExistingReceiptNumber(receiptNumber: string) {
   return !!existing;
 }
 
-export async function searchColdInwardByReceipt(receiptNo: string) {
-  if (!receiptNo || typeof receiptNo !== 'string') return null;
-  
-  await connectToDatabase();
-  const session = await requireSession();
-  
-  const inwards = await ColdInward.find({ 
-    receiptNumber: { $regex: new RegExp(`^${receiptNo.trim()}$`, 'i') },
-    remainingQuantityKg: { $gt: 0 },
-    ...getTenantFilter(session)
-  })
-    .sort({ createdAt: -1 })
-    .limit(10)
-    .populate('clientId', 'name mobile')
-    .populate('commodityId', 'name type gradingType')
-    .populate('warehouseId', 'name')
-    .lean();
+async function enrichInwardWithRemainingStock(inward: any, tenantFilter: any) {
+  const Pledge = mongoose.models.Pledge || (await import('@/lib/models/Pledge')).default;
+  const [selfTransfers, outwards, pledgeAgg] = await Promise.all([
+    mongoose.model('ColdTransfer').find({
+      originalInwardId: inward._id,
+      transferType: { $ne: 'Purchase' },
+      ...tenantFilter,
+    }).lean(),
+    mongoose.model('ColdOutward').find({
+      inwardId: inward._id,
+      remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] },
+      ...tenantFilter,
+    }).lean(),
+    Pledge.aggregate([
+      { $match: { status: 'ACTIVE' } },
+      { $unwind: '$items' },
+      { $match: { 'items.inwardId': inward._id, 'items.storageType': 'COLD' } },
+      { $group: { _id: null, totalPledged: { $sum: '$items.pledgedQuantity' } } },
+    ]),
+  ]);
 
+  const pledgedQty = pledgeAgg[0]?.totalPledged || 0;
+  const calc = calculateRemainingInwardStock(inward, outwards, selfTransfers, { pledgedQty });
 
-  if (!inwards || inwards.length === 0) return null;
+  return {
+    calc,
+    selfTransfers,
+    enriched: {
+      ...JSON.parse(JSON.stringify(inward)),
+      uniqueKey: inward._id.toString(),
+      availableQty: calc.availableQty,
+      availableBags: calc.availableBags,
+      remainingQuantityKg: calc.physicalRemainingKg,
+      remainingBagsCount: calc.physicalRemainingBags,
+      remainingJin: calc.remainingJin,
+      remainingMixed: calc.remainingMixed,
+      pledgedQuantity: pledgedQty,
+      availableAllocations: calc.availableAllocations,
+    },
+  };
+}
 
-  // We need to find the one that ACTUALLY has stock, considering transfers
-  for (const inward of inwards) {
-    const transfers = await mongoose.model('ColdTransfer').find({ originalInwardId: inward._id }).lean();
-    let totalTransferred = 0;
-    transfers.forEach((t: any) => { totalTransferred += (t.quantityKg || 0); });
-    
-    const outwards = await mongoose.model('ColdOutward').find({ inwardId: inward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-    let totalOutward = 0;
-    outwards.forEach((o: any) => { totalOutward += (o.quantityKg || 0); });
-    
-    const actualRemaining = (inward.quantityKg || 0) - totalOutward - totalTransferred;
-    
-    if (actualRemaining > 0) {
-      return JSON.parse(JSON.stringify(inward));
-    }
-    
-    // If no stock on original, check if it was transferred to someone else who might have stock
-    for (const t of transfers as any[]) {
-      if (t.newInwardId && t.newInwardId.toString() !== inward._id.toString()) {
-        const transferredInward = await ColdInward.findOne({ _id: t.newInwardId }).populate('clientId', 'name mobile').populate('commodityId', 'name type gradingType').populate('warehouseId', 'name').lean();
-        if (transferredInward) {
-           const nextTransfers = await mongoose.model('ColdTransfer').find({ originalInwardId: transferredInward._id }).lean();
-           let nextTotalTransferred = 0;
-           nextTransfers.forEach((nt: any) => { nextTotalTransferred += (nt.quantityKg || 0); });
-           const nextOutwards = await mongoose.model('ColdOutward').find({ inwardId: transferredInward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-           let nextTotalOutward = 0;
-           nextOutwards.forEach((no: any) => { nextTotalOutward += (no.quantityKg || 0); });
-           
-           if ((transferredInward.quantityKg || 0) - nextTotalOutward - nextTotalTransferred > 0) {
-             const result = JSON.parse(JSON.stringify(transferredInward));
-             result.receiptNumber = inward.receiptNumber;
-             result.lotNo = inward.lotNo;
-             return result;
-           }
+async function resolveAvailableInwardRecord(inward: any, tenantFilter: any) {
+  const { calc, selfTransfers, enriched } = await enrichInwardWithRemainingStock(inward, tenantFilter);
+  if (calc.availableQty > 0) {
+    return enriched;
+  }
+
+  for (const t of selfTransfers as any[]) {
+    if (t.newInwardId && t.newInwardId.toString() !== inward._id.toString()) {
+      const transferredInward = await ColdInward.findOne({ _id: t.newInwardId, ...tenantFilter })
+        .populate('clientId', 'name mobile')
+        .populate('commodityId', 'name type gradingType unit siUnit')
+        .populate('warehouseId', 'name chambers')
+        .lean();
+
+      if (transferredInward) {
+        const next = await enrichInwardWithRemainingStock(transferredInward, tenantFilter);
+        if (next.calc.availableQty > 0) {
+          return {
+            ...next.enriched,
+            receiptNumber: inward.receiptNumber,
+            lotNo: inward.lotNo,
+          };
         }
       }
     }
   }
-  
+
+  return null;
+}
+
+export async function searchColdInwardByReceipt(receiptNo: string) {
+  if (!receiptNo || typeof receiptNo !== 'string') return null;
+
+  await connectToDatabase();
+  const session = await requireSession();
+  const tenantFilter = getTenantFilter(session);
+
+  const inwards = await ColdInward.find({
+    receiptNumber: { $regex: new RegExp(`^${receiptNo.trim()}$`, 'i') },
+    remainingQuantityKg: { $gt: 0 },
+    ...tenantFilter,
+  })
+    .sort({ createdAt: -1 })
+    .limit(10)
+    .populate('clientId', 'name mobile')
+    .populate('commodityId', 'name type gradingType unit siUnit')
+    .populate('warehouseId', 'name chambers')
+    .lean();
+
+  if (!inwards || inwards.length === 0) return null;
+
+  for (const inward of inwards) {
+    const resolved = await resolveAvailableInwardRecord(inward, tenantFilter);
+    if (resolved) return resolved;
+  }
+
   return null;
 }
 
 export async function searchColdInwardByLotNo(lotNo: string) {
   if (!lotNo || typeof lotNo !== 'string') return null;
-  
+
   await connectToDatabase();
   const session = await requireSession();
-  
-  const inwards = await ColdInward.find({ 
+  const tenantFilter = getTenantFilter(session);
+
+  const inwards = await ColdInward.find({
     lotNo: { $regex: new RegExp(`^${lotNo.trim()}$`, 'i') },
     remainingQuantityKg: { $gt: 0 },
-    ...getTenantFilter(session)
+    ...tenantFilter,
   })
     .sort({ createdAt: -1 })
     .limit(10)
     .populate('clientId', 'name mobile')
-    .populate('commodityId', 'name type gradingType')
-    .populate('warehouseId', 'name')
+    .populate('commodityId', 'name type gradingType unit siUnit')
+    .populate('warehouseId', 'name chambers')
     .lean();
-
 
   if (!inwards || inwards.length === 0) return null;
 
   for (const inward of inwards) {
-    const transfers = await mongoose.model('ColdTransfer').find({ originalInwardId: inward._id }).lean();
-    let totalTransferred = 0;
-    transfers.forEach((t: any) => { totalTransferred += (t.quantityKg || 0); });
-    
-    const outwards = await mongoose.model('ColdOutward').find({ inwardId: inward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-    let totalOutward = 0;
-    outwards.forEach((o: any) => { totalOutward += (o.quantityKg || 0); });
-    
-    const actualRemaining = (inward.quantityKg || 0) - totalOutward - totalTransferred;
-    
-    if (actualRemaining > 0) {
-      return JSON.parse(JSON.stringify(inward));
-    }
-    
-    for (const t of transfers as any[]) {
-      if (t.newInwardId && t.newInwardId.toString() !== inward._id.toString()) {
-        const transferredInward = await ColdInward.findOne({ _id: t.newInwardId }).populate('clientId', 'name mobile').populate('commodityId', 'name type gradingType').populate('warehouseId', 'name').lean();
-        if (transferredInward) {
-           const nextTransfers = await mongoose.model('ColdTransfer').find({ originalInwardId: transferredInward._id }).lean();
-           let nextTotalTransferred = 0;
-           nextTransfers.forEach((nt: any) => { nextTotalTransferred += (nt.quantityKg || 0); });
-           const nextOutwards = await mongoose.model('ColdOutward').find({ inwardId: transferredInward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-           let nextTotalOutward = 0;
-           nextOutwards.forEach((no: any) => { nextTotalOutward += (no.quantityKg || 0); });
-           
-           if ((transferredInward.quantityKg || 0) - nextTotalOutward - nextTotalTransferred > 0) {
-             const result = JSON.parse(JSON.stringify(transferredInward));
-             result.receiptNumber = inward.receiptNumber;
-             result.lotNo = inward.lotNo;
-             return result;
-           }
-        }
-      }
-    }
+    const resolved = await resolveAvailableInwardRecord(inward, tenantFilter);
+    if (resolved) return resolved;
   }
-  
+
   return null;
 }
 
 export async function searchMultipleColdInwardsByLotNo(lotNo?: string) {
   await connectToDatabase();
   const session = await requireSession();
-  
-  const query: any = { 
+  const tenantFilter = getTenantFilter(session);
+
+  const query: any = {
     remainingQuantityKg: { $gt: 0 },
-    ...getTenantFilter(session)
+    ...tenantFilter,
   };
 
   if (lotNo && typeof lotNo === 'string' && lotNo.trim()) {
@@ -359,53 +345,18 @@ export async function searchMultipleColdInwardsByLotNo(lotNo?: string) {
     .sort({ createdAt: -1 })
     .limit(50)
     .populate('clientId', 'name mobile')
-    .populate('commodityId', 'name type gradingType')
-    .populate('warehouseId', 'name')
+    .populate('commodityId', 'name type gradingType unit siUnit')
+    .populate('warehouseId', 'name chambers')
     .lean();
 
   if (!inwards || inwards.length === 0) return [];
 
   const results: any[] = [];
-  
   for (const inward of inwards) {
-    const transfers = await mongoose.model('ColdTransfer').find({ originalInwardId: inward._id }).lean();
-    let totalTransferred = 0;
-    transfers.forEach((t: any) => { totalTransferred += (t.quantityKg || 0); });
-    
-    const outwards = await mongoose.model('ColdOutward').find({ inwardId: inward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-    let totalOutward = 0;
-    outwards.forEach((o: any) => { totalOutward += (o.quantityKg || 0); });
-    
-    const actualRemaining = (inward.quantityKg || 0) - totalOutward - totalTransferred;
-    
-    if (actualRemaining > 0) {
-      results.push(JSON.parse(JSON.stringify(inward)));
-      continue;
-    }
-    
-    for (const t of transfers as any[]) {
-      if (t.newInwardId && t.newInwardId.toString() !== inward._id.toString()) {
-        const transferredInward = await ColdInward.findOne({ _id: t.newInwardId }).populate('clientId', 'name mobile').populate('commodityId', 'name type gradingType').populate('warehouseId', 'name').lean();
-        if (transferredInward) {
-           const nextTransfers = await mongoose.model('ColdTransfer').find({ originalInwardId: transferredInward._id }).lean();
-           let nextTotalTransferred = 0;
-           nextTransfers.forEach((nt: any) => { nextTotalTransferred += (nt.quantityKg || 0); });
-           const nextOutwards = await mongoose.model('ColdOutward').find({ inwardId: transferredInward._id, remarks: { $nin: ['Ownership Transfer Out', 'Ownership Transfer Purchase'] } }).lean();
-           let nextTotalOutward = 0;
-           nextOutwards.forEach((no: any) => { nextTotalOutward += (no.quantityKg || 0); });
-           
-           if ((transferredInward.quantityKg || 0) - nextTotalOutward - nextTotalTransferred > 0) {
-             const result = JSON.parse(JSON.stringify(transferredInward));
-             result.receiptNumber = inward.receiptNumber;
-             result.lotNo = inward.lotNo;
-             results.push(result);
-             break;
-           }
-        }
-      }
-    }
+    const resolved = await resolveAvailableInwardRecord(inward, tenantFilter);
+    if (resolved) results.push(resolved);
   }
-  
+
   return results;
 }
 export async function getColdInwardById(id: string) {

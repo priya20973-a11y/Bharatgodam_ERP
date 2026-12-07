@@ -216,6 +216,9 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
 
   // Helper to get floor count for chamber c (1-indexed)
   const getFloorCountForChamber = (c: number) => {
+    if (isEdit && initialData?.chambers?.[c - 1]?.floors) {
+      return initialData.chambers[c - 1].floors.length;
+    }
     if (sameFloorsPerChamber) return formData.noOfFloors || 1;
     return chamberFloorsConfig[c - 1] || 1;
   };
@@ -350,6 +353,25 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
         return;
       }
 
+      // Validate duplicate floor names within each chamber
+      for (let c = 1; c <= formData.noOfChambers; c++) {
+        const floorsCount = getFloorCountForChamber(c);
+        const cName = formatChamberName(chamberCustomNames[c], c);
+        const seenFloorNames = new Set<string>();
+        for (let f = 1; f <= floorsCount; f++) {
+          const fNo = isEdit ? (initialData?.chambers?.[c - 1]?.floors?.[f - 1]?.floorNo || f) : f;
+          const rawFloorName = floorCustomNames[`${c}-${f}`];
+          const resolvedFloorName = rawFloorName && rawFloorName.trim() !== '' ? rawFloorName.trim() : formatFloorName(null, fNo);
+          const normalized = resolvedFloorName.toLowerCase();
+          if (seenFloorNames.has(normalized)) {
+            toast.error(`Duplicate floor name "${resolvedFloorName}" in ${cName}. Floor names must be unique within the same chamber.`);
+            setLoading(false);
+            return;
+          }
+          seenFloorNames.add(normalized);
+        }
+      }
+
       // Validate per-floor grid dimensions & layout
       for (let c = 1; c <= formData.noOfChambers; c++) {
         const floorsCount = getFloorCountForChamber(c);
@@ -414,7 +436,7 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
             const fLayout = getFloorLayout(cIdx + 1, fIdx + 1);
             return {
               ...f,
-              name: floorCustomNames[`${cIdx + 1}-${fIdx + 1}`] && floorCustomNames[`${cIdx + 1}-${fIdx + 1}`].trim() !== '' ? floorCustomNames[`${cIdx + 1}-${fIdx + 1}`].trim() : formatFloorName(null, fIdx + 1),
+              name: floorCustomNames[`${cIdx + 1}-${fIdx + 1}`] && floorCustomNames[`${cIdx + 1}-${fIdx + 1}`].trim() !== '' ? floorCustomNames[`${cIdx + 1}-${fIdx + 1}`].trim() : formatFloorName(null, f.floorNo || fIdx + 1),
               stackLayout: fLayout.stackLayout,
               gridRows: fLayout.gridRows,
               gridCols: fLayout.gridCols,
