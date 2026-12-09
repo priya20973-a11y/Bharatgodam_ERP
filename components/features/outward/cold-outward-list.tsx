@@ -41,7 +41,9 @@ interface ColdOutwardListProps {
   commodities?: NamedRecord[];
   warehouses?: NamedRecord[];
   onEditDraft?: (draft: OfflineTransaction) => void;
+  onPostDraft?: (draft: OfflineTransaction) => void;
   onDeleteDraft?: (draft: OfflineTransaction) => void;
+  online?: boolean;
   canEdit?: boolean;
   canDelete?: boolean;
   canPost?: boolean;
@@ -97,7 +99,9 @@ export default function ColdOutwardList({
   commodities = [],
   warehouses = [],
   onEditDraft,
+  onPostDraft,
   onDeleteDraft,
+  online = true,
   canEdit = true,
   canDelete = true,
   canPost = true,
@@ -736,14 +740,24 @@ export default function ColdOutwardList({
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex min-w-32 justify-end gap-1">
-                      {(canEdit || (!canEdit && canPost && transaction.draftSyncState === 'SYNCED')) && (
+                      {canEdit && (
                         <Button
                           size="sm"
                           variant="outline"
                           disabled={transaction.remotePendingOnly}
                           onClick={() => onEditDraft?.(transaction)}
                         >
-                          <FileEdit className="mr-1 h-3.5 w-3.5" /> {canEdit ? 'Edit' : 'Post'}
+                          <FileEdit className="mr-1 h-3.5 w-3.5" /> Edit
+                        </Button>
+                      )}
+                      {canPost && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!online || transaction.remotePendingOnly || transaction.draftSyncState === 'SYNCING'}
+                          onClick={() => onPostDraft?.(transaction)}
+                        >
+                          Post
                         </Button>
                       )}
                       {canDelete && (

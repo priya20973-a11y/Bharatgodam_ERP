@@ -20,6 +20,7 @@ import {
   type SharedOfflinePendingState,
 } from '@/lib/offline-db';
 import { removeOfflineDraft, syncOfflineDrafts } from '@/lib/offline-draft-sync';
+import { submitOfflineTransactionDraft } from '@/lib/offline-inward-sync';
 import {
   fetchSharedOfflineDraft,
   postSharedOfflineDraft,
@@ -62,6 +63,7 @@ export default function ColdOutwardWrapper({ initialOutwards, clients, commoditi
   const [sharedCounts, setSharedCounts] = useState<OfflineDraftSyncCounts>();
   const [online, setOnline] = useState(true);
   const [isSyncingDrafts, setIsSyncingDrafts] = useState(false);
+  const [submittingOfflineDraftId, setSubmittingOfflineDraftId] = useState<string>();
   const [sharedDraft, setSharedDraft] = useState<SharedOfflineDraft | null>(null);
   const [isLoadingSharedDraft, setIsLoadingSharedDraft] = useState(
     Boolean(searchParams?.resume) && (canEdit || canPost),
@@ -250,6 +252,42 @@ export default function ColdOutwardWrapper({ initialOutwards, clients, commoditi
     router.push(`${route}?resume=${encodeURIComponent(draft.transactionId)}`);
   };
 
+  const handlePostOfflineDraft = async (draft: OfflineTransaction) => {
+    if (!canPost) {
+      toast.error('You do not have permission to post outward transactions.');
+      return;
+    }
+    if (!userId || submittingOfflineDraftId) return;
+    if (draft.remotePendingOnly) {
+      toast.error('The Draft payload is still on its source device. Confirm Draft Sync there first.');
+      return;
+    }
+    if (!online) {
+      toast.error('Reconnect before posting this Draft.');
+      return;
+    }
+    if (draft.serverSubmitted) {
+      toast.error('This draft was submitted on another device and cannot be submitted again.');
+      return;
+    }
+    setSubmittingOfflineDraftId(draft.transactionId);
+    try {
+      const result = await submitOfflineTransactionDraft(draft.transactionId, userId, 'COLD_OUTWARD');
+      if (!result.success) {
+        toast.error(result.error || 'Outward submission failed. The Draft remains on this device.');
+        return;
+      }
+      toast.success('Outward submitted successfully.');
+      await refreshData();
+      window.dispatchEvent(new Event('offline-draft-sync-requested'));
+    } catch (error) {
+      console.error('Unable to submit the local cold-storage outward draft:', error);
+      toast.error('The Draft remains on this device, but could not be submitted.');
+    } finally {
+      setSubmittingOfflineDraftId(undefined);
+    }
+  };
+
   const handleDiscardOfflineDraft = async (draft: OfflineTransaction) => {
     if (!canDelete) {
       toast.error('You do not have permission to delete outward drafts.');
@@ -389,7 +427,9 @@ export default function ColdOutwardWrapper({ initialOutwards, clients, commoditi
         commodities={commodities}
         warehouses={warehouses}
         onEditDraft={handleEditOfflineDraft}
+        onPostDraft={(draft) => void handlePostOfflineDraft(draft)}
         onDeleteDraft={handleDiscardOfflineDraft}
+        online={online}
         canEdit={canEdit}
         canDelete={canDelete}
         canPost={canPost}
