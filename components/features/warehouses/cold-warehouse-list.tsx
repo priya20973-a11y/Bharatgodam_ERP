@@ -38,6 +38,7 @@ export default function ColdWarehouseList({
             <TableHead className="font-semibold">{t('warehouses.warehouseId')}</TableHead>
             <TableHead className="font-semibold">{t('warehouses.name')}</TableHead>
             <TableHead className="font-semibold">{t('warehouses.address')}</TableHead>
+            <TableHead className="font-semibold">Warehouse Description</TableHead>
             <TableHead className="text-right font-semibold">{t('warehouses.chambers')}</TableHead>
             <TableHead className="text-right font-semibold">{t('warehouses.floors')}</TableHead>
             <TableHead className="text-right font-semibold">{t('warehouses.stacks')}</TableHead>
@@ -49,7 +50,7 @@ export default function ColdWarehouseList({
         <TableBody>
           {warehouses.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={9} className="h-24 text-center text-slate-500">
+              <TableCell colSpan={10} className="h-24 text-center text-slate-500">
                 {t('warehouses.noWarehousesFound')}
               </TableCell>
             </TableRow>
@@ -60,6 +61,9 @@ export default function ColdWarehouseList({
                   <TableCell className="text-slate-600">{w.warehouseId || '-'}</TableCell>
                   <TableCell className="font-medium text-slate-900">{w.name}</TableCell>
                   <TableCell className="max-w-[200px] truncate text-slate-600" title={w.address}>{w.address}</TableCell>
+                  <TableCell className="max-w-[240px] whitespace-pre-wrap text-slate-600" title={w.warehouseDescription || ''}>
+                    {w.warehouseDescription || '-'}
+                  </TableCell>
                   <TableCell className="text-right text-slate-700">{formatNumber(w.noOfChambers)}</TableCell>
                   <TableCell className="text-right text-slate-700">{formatNumber(w.noOfFloors)}</TableCell>
                   <TableCell className="text-right text-slate-700">{formatNumber(w.noOfStacks)}</TableCell>

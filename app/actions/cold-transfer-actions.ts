@@ -7,6 +7,7 @@ import ColdOutward from '@/lib/models/ColdOutward';
 import ColdTransfer from '@/lib/models/ColdTransfer';
 import ColdCommodity from '@/lib/models/ColdCommodity';
 import ColdWarehouse from '@/lib/models/ColdWarehouse';
+import Client from '@/lib/models/Client';
 import { revalidatePath } from 'next/cache';
 import { getTenantFilter, requireSession, appendOwnership } from '@/lib/ownership';
 import { getDb } from '@/lib/mongodb';
@@ -21,6 +22,7 @@ export async function getAvailableInwardsForTransfer(clientId: string, transferT
   // Ensure models are registered to avoid MissingSchemaError when populating
   ColdCommodity.init();
   ColdWarehouse.init();
+  Client.init();
 
   const inwards = await ColdInward.find({ clientId: new mongoose.Types.ObjectId(clientId), ...tenantFilter })
     .populate('commodityId', 'name type')
@@ -154,6 +156,7 @@ export async function searchAvailableInwardsForTransfer(query: string, searchBy:
   const tenantFilter = getTenantFilter(session);
   ColdCommodity.init();
   ColdWarehouse.init();
+  Client.init();
 
   const terms = query.split(/[\s,]+/).filter(Boolean);
   if (terms.length === 0) return [];
@@ -565,6 +568,7 @@ export async function getColdTransfers() {
   const tenantFilter = getTenantFilter(session);
   ColdCommodity.init();
   ColdWarehouse.init();
+  Client.init();
 
   const transfers = await ColdTransfer.find(tenantFilter)
     .populate('fromClientId', 'name mobile')

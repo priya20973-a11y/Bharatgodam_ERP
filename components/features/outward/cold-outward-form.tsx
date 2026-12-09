@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { useSession } from 'next-auth/react';
 import { createBatchColdOutwards, getAvailableInwardsForClient, resolveQRForColdOutward } from '@/app/actions/cold-outward-actions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,6 +17,8 @@ import OutwardQRScannerModal from './outward-qr-scanner-modal';
 import StackQRScannerModal from '@/components/features/inward/stack-qr-scanner-modal';
 import { parseStackQrString, verifyStackMatch, getUniqueInwardStacks, isSingleStackAllocMatch, InwardStackLocation } from '@/lib/utils/stack-qr-parser';
 import { formatChamberName, formatFloorName } from '@/lib/utils/cold-naming';
+import { enqueueOfflineTransaction, type OfflineTransaction } from '@/lib/offline-db';
+import type { SharedOfflineDraft } from '@/lib/offline-db';
 
 const formatLocation = (alloc: any, inwardId: string) => {
   const chamber = alloc.chamberName || alloc.chamberNo;
@@ -54,22 +57,124 @@ interface ColdOutwardFormProps {
   warehouses: any[];
   onSuccess: () => void;
   prefillData?: any;
+  sharedDraft?: SharedOfflineDraft;
+  onSaveSharedDraft?: (payload: Record<string, unknown>) => Promise<void>;
+  onPostSharedDraft?: (payload: Record<string, unknown>) => Promise<void>;
+  offlineMode?: {
+    inwards: any[];
+    draft?: OfflineTransaction;
+    onSaveDraft: (payload: Record<string, unknown>, transactionId: string) => Promise<boolean>;
+    resetVersion?: number;
+  };
+  canAdd?: boolean;
+  canEdit?: boolean;
+  canPost?: boolean;
 }
 
-export default function ColdOutwardForm({ clients, commodities, warehouses, onSuccess, prefillData }: ColdOutwardFormProps) {
-  const { t, formatNumber } = useColdTranslation();
-  const [loading, setLoading] = useState(false);
+interface ScannedInwardLot {
+  _id: string;
+  uniqueKey?: string;
+  lotNo?: string | number;
+}
 
-  const [clientId, setClientId] = useState('');
-  const [clientIds, setClientIds] = useState<string[]>([]);
+function getOfflineQrIdentifier(value: string): string {
+  const trimmed = value.trim();
+  try {
+    const url = new URL(trimmed);
+    const match = url.pathname.match(/\/(?:qr\/transfer|qr\/inward|cold\/inward\/qr)\/([^/]+)/);
+    return match ? decodeURIComponent(match[1]) : trimmed;
+  } catch {
+    const match = trimmed.match(/\/(?:qr\/transfer|qr\/inward|cold\/inward\/qr)\/([^/?#]+)/);
+    return match ? decodeURIComponent(match[1]) : trimmed;
+  }
+}
+
+export default function ColdOutwardForm({
+  clients,
+  commodities,
+  warehouses,
+  onSuccess,
+  prefillData,
+  sharedDraft,
+  onSaveSharedDraft,
+  onPostSharedDraft,
+  offlineMode,
+  canAdd = true,
+  canEdit = true,
+  canPost = true,
+}: ColdOutwardFormProps) {
+  const { t, formatNumber } = useColdTranslation();
+  const { data: session } = useSession();
+  const offlineInwards = offlineMode?.inwards;
+  const offlineDraft = offlineMode?.draft;
+  const startWithBlankOfflineForm = Boolean(offlineMode?.resetVersion);
+  const resolveInwardWarehouseName = (inward: unknown, alloc?: unknown): string => {
+    const inwardObj = inward && typeof inward === 'object' ? (inward as Record<string, unknown>) : undefined;
+    const allocObj = alloc && typeof alloc === 'object' ? (alloc as Record<string, unknown>) : undefined;
+    const inwardWh = inwardObj?.warehouseId && typeof inwardObj.warehouseId === 'object'
+      ? (inwardObj.warehouseId as Record<string, unknown>)
+      : undefined;
+    const allocWh = allocObj?.warehouseId && typeof allocObj.warehouseId === 'object'
+      ? (allocObj.warehouseId as Record<string, unknown>)
+      : undefined;
+
+    for (const candidate of [
+      allocObj?.warehouseName,
+      allocWh?.name,
+      inwardObj?.warehouseName,
+      inwardWh?.name,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+
+    const rawWarehouseId =
+      allocWh?._id ||
+      (typeof allocObj?.warehouseId === 'string' ? allocObj.warehouseId : '') ||
+      inwardWh?._id ||
+      (typeof inwardObj?.warehouseId === 'string' ? inwardObj.warehouseId : '');
+    if (rawWarehouseId) {
+      const matched = (warehouses as Array<{ _id?: unknown; name?: unknown }>).find(
+        (warehouse) => String(warehouse._id) === String(rawWarehouseId),
+      );
+      if (typeof matched?.name === 'string' && matched.name.trim()) {
+        return matched.name.trim();
+      }
+    }
+    return '';
+  };
+  const [loading, setLoading] = useState(false);
+  const sharedPayload = sharedDraft?.payload as Record<string, any> | undefined;
+  const sharedItems = Array.isArray(sharedPayload?.items) ? sharedPayload.items : [];
+  const initialOwnerIds = Array.isArray(sharedPayload?.offlineOwnerIds)
+    ? sharedPayload.offlineOwnerIds.map(String)
+    : Array.from(new Set(
+      sharedItems
+        .map((item: any) => String(item.clientId?._id || item.clientId || item.warehouseId?._id || item.warehouseId || ''))
+        .filter(Boolean),
+    ));
+  const soleWarehouseId = warehouses.length === 1 && warehouses[0]?._id
+    ? String(warehouses[0]._id)
+    : '';
+
+  const [clientId, setClientId] = useState(
+    String(sharedPayload?.clientId || initialOwnerIds[0] || (startWithBlankOfflineForm ? '' : soleWarehouseId)),
+  );
+  const [clientIds, setClientIds] = useState<string[]>(
+    initialOwnerIds.length > 0 ? initialOwnerIds : !startWithBlankOfflineForm && soleWarehouseId ? [soleWarehouseId] : [],
+  );
   const [availableInwards, setAvailableInwards] = useState<any[]>([]);
+  const [availableInwardsLoaded, setAvailableInwardsLoaded] = useState(false);
   
-  const [isCarryOver, setIsCarryOver] = useState(true);
-  const [carryOverClientId, setCarryOverClientId] = useState('');
+  const [isCarryOver, setIsCarryOver] = useState(Boolean(sharedPayload?.isCarryOver ?? true));
+  const [carryOverClientId, setCarryOverClientId] = useState(String(sharedPayload?.carryOverClientId || ''));
 
   // QR Scanner State
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
   const [isResolvingQr, setIsResolvingQr] = useState(false);
+  const [offlineQrMessage, setOfflineQrMessage] = useState('');
+  const [offlineValidationMessage, setOfflineValidationMessage] = useState('');
 
   // Receipt Search State
   const [searchReceiptNo, setSearchReceiptNo] = useState('');
@@ -81,31 +186,51 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
   const [lotSearchResults, setLotSearchResults] = useState<any[]>([]);
   const [isLotDropdownOpen, setIsLotDropdownOpen] = useState(false);
   const [selectedLotIds, setSelectedLotIds] = useState<string[]>([]);
+  const [qrSelectedInward, setQrSelectedInward] = useState<ScannedInwardLot | null>(null);
   const [lotCacheMap, setLotCacheMap] = useState<Map<string, any>>(new Map());
+  const lotSearchRequestRef = useRef(0);
   const lotDropdownRef = useRef<HTMLDivElement>(null);
   const lotSearchInputRef = useRef<HTMLInputElement>(null);
 
+  const formatOfflineCommodityDisplay = (inward: any): string => {
+    const commodityRef = inward?.commodityId;
+    const commodity = typeof commodityRef === 'object'
+      ? commodityRef
+      : commodities.find((entry: any) => entry._id === commodityRef);
+    const name = String(commodity?.name || commodityRef?.name || commodityRef || inward?.commodityName || '');
+    const variety = String(
+      commodity?.variety ||
+      commodity?.type ||
+      inward?.variety ||
+      ''
+    ).trim();
+    return variety ? `${name} (${variety})` : name;
+  };
+
   // Common Editable fields
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
-  const [remarks, setRemarks] = useState('');
-  const [note, setNote] = useState('');
-  const [truckNo, setTruckNo] = useState('');
-  const [vehicleType, setVehicleType] = useState('Truck');
+  const [date, setDate] = useState(String(sharedPayload?.date || new Date().toISOString()).slice(0, 10));
+  const [remarks, setRemarks] = useState(String(sharedPayload?.remarks || ''));
+  const [note, setNote] = useState(String(sharedPayload?.note || ''));
+  const [truckNo, setTruckNo] = useState(String(sharedPayload?.truckNo || ''));
+  const [vehicleType, setVehicleType] = useState(String(sharedPayload?.vehicleType || 'Truck'));
   const [vehicleTypeOther, setVehicleTypeOther] = useState('');
-  const [weighbridgeSlipNo, setWeighbridgeSlipNo] = useState('');
-  const [weighbridgeCharge, setWeighbridgeCharge] = useState<number | ''>('');
+  const [weighbridgeSlipNo, setWeighbridgeSlipNo] = useState(String(sharedPayload?.weighbridgeSlipNo || ''));
+  const [weighbridgeCharge, setWeighbridgeCharge] = useState<number | ''>(sharedPayload?.weighbridgeCharge ?? '');
 
   // Common Global Record Fields
-  const [globalGrossWeight, setGlobalGrossWeight] = useState<number | ''>('');
-  const [globalEmptyWeight, setGlobalEmptyWeight] = useState<number | ''>('');
-  const [displayWeightDetails, setDisplayWeightDetails] = useState(false);
-  const [transportationName, setTransportationName] = useState('');
-  const [driverNumber, setDriverNumber] = useState('');
+  const [globalGrossWeight, setGlobalGrossWeight] = useState<number | ''>(sharedItems[0]?.grossWeight ?? '');
+  const [globalEmptyWeight, setGlobalEmptyWeight] = useState<number | ''>(sharedItems[0]?.emptyWeight ?? '');
+  const [displayWeightDetails, setDisplayWeightDetails] = useState(Boolean(sharedItems[0]?.displayWeightDetails));
+  const [transportationName, setTransportationName] = useState(String(sharedItems[0]?.transportationName || ''));
+  const [driverNumber, setDriverNumber] = useState(String(sharedItems[0]?.driverNumber || ''));
 
   // Selected Inwards
   const [selectedItems, setSelectedItems] = useState<any[]>([]);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const hydratedDraftId = useRef<string | undefined>(undefined);
+  const formRef = useRef<HTMLFormElement>(null);
+  const saveDraftRequested = useRef(false);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -120,55 +245,239 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
   }, [dropdownRef]);
 
   useEffect(() => {
-    if (isCarryOver && clientIds.length > 0) {
-      Promise.all(clientIds.map(cId => {
-        const isWarehouse = warehouses.some((w: any) => w._id === cId);
-        return getAvailableInwardsForClient(cId, isWarehouse);
-      })).then(results => {
-        let items = results.flat() || [];
-        if (prefillData?.warehouseId && prefillData?.chamberName && prefillData?.floorNo && prefillData?.stackNo) {
-          items = items.filter((i: any) => {
-            const chMatch = i.chamberName === prefillData.chamberName || i.chamberNo?.toString() === prefillData.chamberName;
-            return chMatch && i.floorNo === parseInt(prefillData.floorNo) && i.stackNo === parseInt(prefillData.stackNo);
-          });
-        }
-        setAvailableInwards(items);
-        setSelectedItems(prev => prev.filter(item => {
-          const cId = item.inward?.clientId?._id || item.inward?.clientId;
-          const wId = item.inward?.warehouseId?._id || item.inward?.warehouseId;
-          return clientIds.includes(cId) || clientIds.includes(wId);
-        }));
-      });
-    } else if (!isCarryOver && clientId) {
-      const isWarehouse = warehouses.some((w: any) => w._id === clientId);
-      getAvailableInwardsForClient(clientId, isWarehouse).then(res => {
-        let items = res || [];
+    let active = true;
 
-        // Filter by stack if coming from Stack Details page
-        if (prefillData?.warehouseId && prefillData?.chamberName && prefillData?.floorNo && prefillData?.stackNo) {
-          items = items.filter((i: any) => {
-            const chMatch = i.chamberName === prefillData.chamberName || i.chamberNo?.toString() === prefillData.chamberName;
-            return chMatch && i.floorNo === parseInt(prefillData.floorNo) && i.stackNo === parseInt(prefillData.stackNo);
-          });
-        }
-
-        setAvailableInwards(items);
-        setSelectedItems(prev => {
-          if (prev.length > 0 && prev.every(item => {
+    if (offlineInwards) {
+      const ownerIds = isCarryOver ? clientIds : (clientId ? [clientId] : []);
+      const items = ownerIds.length === 0
+        ? []
+        : offlineInwards.filter((inward: any) =>
+          ownerIds.includes(inward._offlineOwnerId || inward.clientId?._id || inward.clientId),
+        );
+      const filteredItems = prefillData?.warehouseId && prefillData?.chamberName &&
+        prefillData?.floorNo && prefillData?.stackNo
+        ? items.filter((inward: any) => {
+          const chamberMatches = inward.chamberName === prefillData.chamberName ||
+            inward.chamberNo?.toString() === prefillData.chamberName;
+          return chamberMatches &&
+            inward.floorNo === Number(prefillData.floorNo) &&
+            inward.stackNo === Number(prefillData.stackNo);
+        })
+        : items;
+      setAvailableInwards(filteredItems);
+      window.setTimeout(() => {
+        if (active) setAvailableInwardsLoaded(true);
+      }, 0);
+      setSelectedItems((previous) => previous.filter((item) =>
+        filteredItems.some((inward: any) => inward.uniqueKey === item.inwardId),
+      ));
+    } else if (isCarryOver && clientIds.length > 0) {
+      void (async () => {
+        try {
+          const results = await Promise.all(clientIds.map(cId => {
+            const isWarehouse = warehouses.some((w: any) => w._id === cId);
+            return getAvailableInwardsForClient(cId, isWarehouse);
+          }));
+          if (!active) return;
+          let items = results.flat() || [];
+          if (prefillData?.warehouseId && prefillData?.chamberName && prefillData?.floorNo && prefillData?.stackNo) {
+            items = items.filter((i: any) => {
+              const chMatch = i.chamberName === prefillData.chamberName || i.chamberNo?.toString() === prefillData.chamberName;
+              return chMatch && i.floorNo === parseInt(prefillData.floorNo) && i.stackNo === parseInt(prefillData.stackNo);
+            });
+          }
+          setAvailableInwards(items);
+          setSelectedItems(prev => prev.filter(item => {
             const cId = item.inward?.clientId?._id || item.inward?.clientId;
             const wId = item.inward?.warehouseId?._id || item.inward?.warehouseId;
-            return cId === clientId || (isWarehouse && wId === clientId);
-          })) {
-            return prev;
+            return clientIds.includes(cId) || clientIds.includes(wId);
+          }));
+        } catch (error) {
+          console.error('Unable to load available stock for the outward Draft:', error);
+          toast.error('Unable to load available stock for this Draft.');
+        } finally {
+          if (active) setAvailableInwardsLoaded(true);
+        }
+      })();
+    } else if (!isCarryOver && clientId) {
+      const isWarehouse = warehouses.some((w: any) => w._id === clientId);
+      void (async () => {
+        try {
+          const res = await getAvailableInwardsForClient(clientId, isWarehouse);
+          if (!active) return;
+          let items = res || [];
+
+          if (prefillData?.warehouseId && prefillData?.chamberName && prefillData?.floorNo && prefillData?.stackNo) {
+            items = items.filter((i: any) => {
+              const chMatch = i.chamberName === prefillData.chamberName || i.chamberNo?.toString() === prefillData.chamberName;
+              return chMatch && i.floorNo === parseInt(prefillData.floorNo) && i.stackNo === parseInt(prefillData.stackNo);
+            });
           }
-          return [];
-        });
-      });
+          setAvailableInwards(items);
+          setSelectedItems(prev => {
+            if (prev.length > 0 && prev.every(item => {
+              const cId = item.inward?.clientId?._id || item.inward?.clientId;
+              const wId = item.inward?.warehouseId?._id || item.inward?.warehouseId;
+              return cId === clientId || (isWarehouse && wId === clientId);
+            })) {
+              return prev;
+            }
+            return [];
+          });
+        } catch (error) {
+          console.error('Unable to load available stock for the outward Draft:', error);
+          toast.error('Unable to load available stock for this Draft.');
+        } finally {
+          if (active) setAvailableInwardsLoaded(true);
+        }
+      })();
     } else {
       setAvailableInwards([]);
       setSelectedItems([]);
+      window.setTimeout(() => {
+        if (active) setAvailableInwardsLoaded(true);
+      }, 0);
     }
-  }, [clientId, clientIds, isCarryOver, warehouses, prefillData]);
+
+    return () => {
+      active = false;
+    };
+  }, [clientId, clientIds, isCarryOver, warehouses, prefillData, offlineInwards]);
+
+  useEffect(() => {
+    const draft = offlineDraft || sharedDraft;
+    const stockSource = offlineInwards || availableInwards;
+    if (
+      !draft ||
+      hydratedDraftId.current === draft.transactionId ||
+      !availableInwardsLoaded
+    ) {
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      const payload = draft.payload as Record<string, any>;
+      const savedItems = Array.isArray(payload.items) ? payload.items : [];
+      if (savedItems.length > 0 && stockSource.length === 0) {
+        toast.error('No current stock is available for this Draft. Its saved data is unchanged.');
+        hydratedDraftId.current = draft.transactionId;
+        return;
+      }
+      const groupedItems = new Map<string, any>();
+      for (const savedItem of savedItems) {
+        const savedInwardId = String(savedItem.inwardId?._id || savedItem.inwardId || '');
+        const inward = stockSource.find((item: any) =>
+          String(item._id) === savedInwardId || String(item.uniqueKey) === savedInwardId,
+        );
+        if (!inward) {
+          toast.error('This Draft references stock that is no longer available. Its saved data is unchanged.');
+          hydratedDraftId.current = draft.transactionId;
+          return;
+        }
+
+        const inwardId = inward.uniqueKey || inward._id;
+        let item = groupedItems.get(inwardId);
+        if (!item) {
+          const commodity = commodities.find(
+            (entry: any) => entry._id === (inward.commodityId?._id || inward.commodityId),
+          );
+          item = {
+            inwardId,
+            inward,
+            grade: savedItem.grade || inward.grade || '',
+            bagsCount: 0,
+            jin: 0,
+            mixed: 0,
+            plusMinus: '-',
+            netWeightLoss: savedItem.netWeightLoss ?? null,
+            grossWeight: savedItem.grossWeight ?? null,
+            emptyWeight: savedItem.emptyWeight ?? 0,
+            outwardWeight: 0,
+            gradingApplied: savedItem.gradingApplied ?? inward.gradingApplied === true,
+            gradingChargeType: savedItem.gradingChargeType ||
+              inward.gradingChargeType || commodity?.gradingCharge?.type || 'Per Bag',
+            gradingRate: Number(savedItem.gradingRate ?? inward.gradingRate ?? commodity?.gradingCharge?.defaultRate ?? 0),
+            verifyStockWithQr: false,
+            verified: true,
+            verifiedStacks: {},
+            verificationError: null,
+            stackSelections: {},
+          };
+          groupedItems.set(inwardId, item);
+        }
+
+        if (savedItem.verifyStockWithQr === true) {
+          item.verifyStockWithQr = true;
+        }
+        const savedVerifiedStacks = savedItem.verifiedStacks;
+        if (
+          savedVerifiedStacks &&
+          typeof savedVerifiedStacks === 'object' &&
+          !Array.isArray(savedVerifiedStacks)
+        ) {
+          for (const stack of getUniqueInwardStacks(inward)) {
+            if (
+              savedVerifiedStacks[stack.key] === true ||
+              savedVerifiedStacks[stack.legacyKey] === true
+            ) {
+              item.verifiedStacks[stack.key] = true;
+            }
+          }
+        }
+
+        const weight = Number(savedItem.quantityKg) || 0;
+        const bags = Number(savedItem.bagsCount) || 0;
+        const jin = Number(savedItem.jin) || 0;
+        const mixed = Number(savedItem.mixed) || 0;
+        item.outwardWeight += weight;
+        item.bagsCount += bags;
+        item.jin += jin;
+        item.mixed += mixed;
+
+        if (inward.availableAllocations?.length > 1) {
+          const allocationKey = `${savedItem.chamberName || savedItem.chamberNo}_${savedItem.floorNo}_${savedItem.stackNo}`;
+          item.stackSelections[allocationKey] = {
+            selected: true,
+            outwardWeight: weight,
+            bagsCount: bags,
+            jin,
+            mixed,
+          };
+        }
+      }
+
+      const firstItem = savedItems[0] || {};
+      const ownerIds = Array.isArray(payload.offlineOwnerIds)
+        ? payload.offlineOwnerIds.map(String)
+        : Array.from(new Set(
+          savedItems
+            .map((item: any) => String(item.clientId?._id || item.clientId || item.warehouseId?._id || item.warehouseId || ''))
+            .filter(Boolean),
+        ));
+      setIsCarryOver(Boolean(payload.isCarryOver));
+      setClientIds(ownerIds);
+      setClientId(String(payload.clientId || ownerIds[0] || firstItem.clientId || ''));
+      setCarryOverClientId(String(payload.carryOverClientId || ''));
+      setDate(String(payload.date || new Date().toISOString()).slice(0, 10));
+      setTruckNo(String(payload.truckNo || ''));
+      const savedVehicleType = String(payload.vehicleType || 'Truck');
+      const vehicleTypes = ['Truck', 'Tempo', 'Pickup', 'Trailer', 'Container', 'Other'];
+      setVehicleType(vehicleTypes.includes(savedVehicleType) ? savedVehicleType : 'Other');
+      setVehicleTypeOther(vehicleTypes.includes(savedVehicleType) ? '' : savedVehicleType);
+      setWeighbridgeSlipNo(String(payload.weighbridgeSlipNo || firstItem.weighbridgeSlipNo || ''));
+      setWeighbridgeCharge(payload.weighbridgeCharge ?? '');
+      setRemarks(String(payload.remarks || ''));
+      setNote(String(payload.note || ''));
+      setGlobalGrossWeight(firstItem.grossWeight ?? '');
+      setGlobalEmptyWeight(firstItem.emptyWeight ?? '');
+      setDisplayWeightDetails(Boolean(firstItem.displayWeightDetails));
+      setTransportationName(String(firstItem.transportationName || ''));
+      setDriverNumber(String(firstItem.driverNumber || ''));
+      setSelectedItems(Array.from(groupedItems.values()));
+      hydratedDraftId.current = draft.transactionId;
+    }, 0);
+    return () => window.clearTimeout(timeoutId);
+  }, [offlineDraft, sharedDraft, offlineInwards, availableInwards, availableInwardsLoaded, commodities]);
 
   // Stack QR Verification State
   const [scanningStackForInwardId, setScanningStackForInwardId] = useState<string | null>(null);
@@ -252,6 +561,69 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
 
     setScanningStackForInwardId(null);
     setScanningTargetStackKey(null);
+  };
+
+  const addOfflineInward = (inward: any, ownerId: string, message: string, verifyStockWithQr: boolean) => {
+    const commodity = commodities.find(
+      (entry: any) => entry._id === (inward.commodityId?._id || inward.commodityId),
+    );
+    const stackSelections: Record<string, any> = {};
+    if (inward.availableAllocations?.length > 1) {
+      inward.availableAllocations.forEach((allocation: any) => {
+        const key = `${allocation.chamberName || allocation.chamberNo}_${allocation.floorNo}_${allocation.stackNo}`;
+        stackSelections[key] = {
+          selected: true,
+          outwardWeight: allocation.availableQty,
+          bagsCount: allocation.bagsCount || null,
+          jin: null,
+          mixed: null,
+        };
+      });
+    }
+    const inwardId = inward.uniqueKey || inward._id;
+    const remainingQty = inward.availableQty ?? inward.remainingQuantityKg ?? inward.quantityKg ?? 0;
+    setClientId(ownerId);
+    if (isCarryOver) {
+      setClientIds((current) => current.includes(ownerId) ? current : [...current, ownerId]);
+    }
+    setAvailableInwards((current) =>
+      current.some((item: any) => item.uniqueKey === inwardId)
+        ? current
+        : [inward, ...current],
+    );
+    setSelectedItems([{
+      inwardId,
+      inward,
+      grade: inward.grade || '',
+      bagsCount: inward.bagsCount || null,
+      jin: inward.jin || null,
+      mixed: inward.mixed || null,
+      plusMinus: '-',
+      netWeightLoss: null,
+      grossWeight: remainingQty || null,
+      emptyWeight: 0,
+      outwardWeight: remainingQty || null,
+      gradingApplied: inward.gradingApplied === true,
+      gradingChargeType: inward.gradingChargeType || commodity?.gradingCharge?.type || 'Per Bag',
+      gradingRate: inward.gradingRate ?? commodity?.gradingCharge?.defaultRate ?? 0,
+      verifyStockWithQr,
+      verified: false,
+      verifiedStacks: {},
+      verificationError: null,
+      stackSelections,
+    }]);
+    toast.success(message);
+  };
+
+  const selectScannedInwardLot = (inward: ScannedInwardLot) => {
+    lotSearchRequestRef.current += 1;
+    setIsSearchingLot(false);
+    const inwardId = inward.uniqueKey || inward._id;
+    setQrSelectedInward(inward);
+    setLotSearchResults([inward]);
+    setLotCacheMap(prev => new Map(prev).set(inwardId, inward));
+    setSelectedLotIds([inwardId]);
+    setSearchLotQuery(String(inward.lotNo || ''));
   };
 
   const buildOutwardItemFromInward = (inward: any, verifyStockWithQr: boolean = false) => {
@@ -341,10 +713,33 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
 
   const handleQrScanSuccess = async (scannedText: string) => {
     setIsResolvingQr(true);
+    setOfflineQrMessage('');
     try {
+      if (offlineMode) {
+        const identifier = getOfflineQrIdentifier(scannedText);
+        const inward = offlineMode.inwards.find((item: any) =>
+          item.qrId === identifier ||
+          String(item._id) === identifier ||
+          item._offlineTransferIds?.includes(identifier),
+        );
+        if (!inward || Number(inward.availableQty) <= 0) {
+          const message = 'No matching inward or ownership-transfer stock is available in this device’s offline data.';
+          setOfflineQrMessage(message);
+          toast.error(message);
+          return;
+        }
+        const ownerId = String(inward._offlineOwnerId || inward.clientId?._id || inward.clientId || '');
+        const message = 'Loaded cached receipt details. Final stock is revalidated when submitted.';
+        selectScannedInwardLot(inward);
+        setOfflineQrMessage(message);
+        addOfflineInward(inward, ownerId, message, true);
+        return;
+      }
+
       const res = await resolveQRForColdOutward(scannedText);
       if (res.success && res.clientId && res.inward) {
         const inward = res.inward;
+        selectScannedInwardLot(inward);
         const newItem = buildOutwardItemFromInward(inward, true);
 
         if (isCarryOver) {
@@ -388,11 +783,30 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
   useEffect(() => {
     if (!isLotDropdownOpen) return;
 
+    if (qrSelectedInward) {
+      return;
+    }
+
+    const requestId = ++lotSearchRequestRef.current;
     const timer = setTimeout(async () => {
       setIsSearchingLot(true);
       try {
+        if (offlineInwards) {
+          const query = searchLotQuery.trim().toLowerCase();
+          const cachedLots = offlineInwards.filter((inward: any) =>
+            !query || String(inward.lotNo || '').toLowerCase().includes(query),
+          );
+          if (requestId !== lotSearchRequestRef.current) return;
+          setLotSearchResults(cachedLots);
+          setLotCacheMap(new Map(
+            cachedLots.map((inward: any) => [inward.uniqueKey || inward._id, inward]),
+          ));
+          return;
+        }
+
         const { searchMultipleColdInwardsByLotNo } = await import('@/app/actions/cold-inward-actions');
         const inwards = await searchMultipleColdInwardsByLotNo(searchLotQuery.trim());
+        if (requestId !== lotSearchRequestRef.current) return;
         setLotSearchResults(inwards || []);
         if (inwards && inwards.length > 0) {
           setLotCacheMap(prev => {
@@ -404,15 +818,18 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
           });
         }
       } catch (err: any) {
+        if (requestId !== lotSearchRequestRef.current) return;
         console.error('Error fetching lots:', err);
         toast.error(err.message || 'Error fetching lot numbers.');
       } finally {
-        setIsSearchingLot(false);
+        if (requestId === lotSearchRequestRef.current) {
+          setIsSearchingLot(false);
+        }
       }
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [searchLotQuery, isLotDropdownOpen]);
+  }, [searchLotQuery, isLotDropdownOpen, offlineInwards, qrSelectedInward]);
 
   // Auto focus search input when dropdown opens
   useEffect(() => {
@@ -430,12 +847,16 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
     }
 
     const inward = lotSearchResults.find(i => (i.uniqueKey || i._id) === itemId) || lotCacheMap.get(itemId);
-    const resClientId = inward?.clientId?._id || inward?.clientId;
+    const resClientId = offlineMode
+      ? inward?._offlineOwnerId || inward?.clientId?._id || inward?.clientId
+      : inward?.clientId?._id || inward?.clientId;
 
     if (!isCarryOver && resClientId) {
       const currentLotClients = selectedLotIds
         .map(id => lotSearchResults.find(i => (i.uniqueKey || i._id) === id) || lotCacheMap.get(id))
-        .map(i => i?.clientId?._id || i?.clientId)
+        .map(i => offlineMode
+          ? i?._offlineOwnerId || i?.clientId?._id || i?.clientId
+          : i?.clientId?._id || i?.clientId)
         .filter(Boolean);
       const targetClient = clientId || (currentLotClients.length > 0 ? currentLotClients[0] : null);
 
@@ -465,14 +886,20 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
       let targetClient = clientId;
       if (!targetClient && selectedLotIds.length > 0) {
         const firstSelected = displayedLots.find(i => (i.uniqueKey || i._id) === selectedLotIds[0]) || lotCacheMap.get(selectedLotIds[0]);
-        targetClient = firstSelected?.clientId?._id || firstSelected?.clientId;
+        targetClient = offlineMode
+          ? firstSelected?._offlineOwnerId || firstSelected?.clientId?._id || firstSelected?.clientId
+          : firstSelected?.clientId?._id || firstSelected?.clientId;
       }
       if (!targetClient && displayedLots.length > 0) {
-        targetClient = displayedLots[0].clientId?._id || displayedLots[0].clientId;
+        targetClient = offlineMode
+          ? displayedLots[0]._offlineOwnerId || displayedLots[0].clientId?._id || displayedLots[0].clientId
+          : displayedLots[0].clientId?._id || displayedLots[0].clientId;
       }
 
       const matching = displayedLots.filter(i => {
-        const cId = i.clientId?._id || i.clientId;
+        const cId = offlineMode
+          ? i._offlineOwnerId || i.clientId?._id || i.clientId
+          : i.clientId?._id || i.clientId;
         return !targetClient || cId === targetClient;
       });
 
@@ -486,10 +913,18 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
 
   const handleClearSelection = () => {
     setSelectedLotIds([]);
+    if (qrSelectedInward) {
+      setQrSelectedInward(null);
+      setSearchLotQuery('');
+    }
   };
 
   const handleRemoveSelectedLot = (id: string) => {
     setSelectedLotIds(prev => prev.filter(item => item !== id));
+    if (qrSelectedInward && (qrSelectedInward.uniqueKey || qrSelectedInward._id) === id) {
+      setQrSelectedInward(null);
+      setSearchLotQuery('');
+    }
   };
 
   const handleAddSelectedLots = () => {
@@ -514,7 +949,9 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         continue;
       }
 
-      const resClientId = inward.clientId?._id || inward.clientId;
+      const resClientId = offlineMode
+        ? inward._offlineOwnerId || inward.clientId?._id || inward.clientId
+        : inward.clientId?._id || inward.clientId;
       if (isCarryOver && resClientId) {
         if (!updatedClientIds.includes(resClientId)) {
           updatedClientIds.push(resClientId);
@@ -603,7 +1040,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
       };
       fetchBySearch();
     }
-  }, [prefillData, commodities, clients]);
+  }, [prefillData, commodities, clients, offlineMode?.inwards]);
 
   const handleAddInward = (inwardId: string) => {
     if (!inwardId) return;
@@ -693,13 +1130,29 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isSavingSharedDraft = saveDraftRequested.current;
+    saveDraftRequested.current = false;
+    const reportValidationError = (message: string) => {
+      if (offlineMode) setOfflineValidationMessage(message);
+      toast.error(message);
+    };
+    const isPermitted = sharedDraft
+      ? (isSavingSharedDraft ? canEdit : canPost)
+      : offlineMode
+        ? (offlineMode.draft ? canEdit : canAdd)
+        : (canAdd && canPost);
+    if (!isPermitted) {
+      reportValidationError('You do not have permission to perform this outward action.');
+      return;
+    }
+    setOfflineValidationMessage('');
     const isAnyClientSelected = isCarryOver ? clientIds.length > 0 : !!clientId;
     if (!isAnyClientSelected || selectedItems.length === 0) {
-      toast.error(t('outward.fillRequired'));
+      reportValidationError(t('outward.fillRequired'));
       return;
     }
     if (!truckNo || truckNo.trim() === '') {
-      toast.error('Truck Number is required');
+      reportValidationError('Truck Number is required');
       return;
     }
 
@@ -710,7 +1163,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         const uniqueStacks = getUniqueInwardStacks(item.inward);
         const unverifiedStack = uniqueStacks.find(s => !item.verifiedStacks?.[s.key]);
         if (unverifiedStack) {
-          toast.error(`Stock verification required for Item ${idx + 1} (${item.inward?.commodityId?.name || 'Inward'}). Unverified stack: ${unverifiedStack.displayName}`);
+          reportValidationError(`Stock verification required for Item ${idx + 1} (${item.inward?.commodityId?.name || 'Inward'}). Unverified stack: ${unverifiedStack.displayName}`);
           return;
         }
       }
@@ -730,6 +1183,12 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
     for (const item of selectedItems) {
       const isMultiStack = item.inward.availableAllocations && item.inward.availableAllocations.length > 1;
       const autoGradingType = commodities.find(c => c._id === (item.inward.commodityId?._id || item.inward.commodityId))?.gradingType || '';
+      const draftVerification = offlineMode || (sharedDraft && isSavingSharedDraft)
+        ? {
+          verifyStockWithQr: item.verifyStockWithQr === true,
+          verifiedStacks: { ...(item.verifiedStacks || {}) },
+        }
+        : {};
 
       if (isMultiStack) {
         const availableAllocations = item.inward.availableAllocations;
@@ -739,7 +1198,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         });
 
         if (selectedAllocations.length === 0) {
-          toast.error(`Please select at least one stack for outward in Item (${item.inward?.commodityId?.name || 'Inward'})`);
+          reportValidationError(`Please select at least one stack for outward in Item (${item.inward?.commodityId?.name || 'Inward'})`);
           return;
         }
 
@@ -749,15 +1208,15 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
           const outwardWeight = Number(stackSel?.outwardWeight || 0);
 
           if (outwardWeight <= 0) {
-            toast.error(`Please enter valid outward weight for selected stack ${alloc.stackName || alloc.stackNo}`);
+            reportValidationError(`Please enter valid outward weight for selected stack ${alloc.stackName || alloc.stackNo}`);
             return;
           }
 
           if (outwardWeight > alloc.availableQty) {
             if ((item.inward?.pledgedQuantity || 0) > 0) {
-              toast.error('Outward not allowed. This quantity is currently pledged and locked. Release the pledge before creating outward.');
+              reportValidationError('Outward not allowed. This quantity is currently pledged and locked. Release the pledge before creating outward.');
             } else {
-              toast.error(`Outward weight for Stack ${alloc.stackName || alloc.stackNo} exceeds available quantity (${alloc.availableQty} KG)`);
+              reportValidationError(`Outward weight for Stack ${alloc.stackName || alloc.stackNo} exceeds available quantity (${alloc.availableQty} KG)`);
             }
             return;
           }
@@ -818,6 +1277,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
             gradingChargeType: item.gradingChargeType,
             gradingRate: item.gradingRate,
             gradingCharge: calculatedGradingCharge,
+            ...draftVerification,
           });
         }
       } else {
@@ -826,7 +1286,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         const calcTotalBags = Number(item.bagsCount || 0) + Number(item.jin || 0) + Number(item.mixed || 0);
 
         if (calcNetWeight <= 0) {
-          toast.error(`Please enter valid weight for inward ${item.inwardId.slice(-4)}`);
+          reportValidationError(`Please enter valid weight for inward ${item.inwardId.slice(-4)}`);
           return;
         }
 
@@ -838,9 +1298,9 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
 
         if (calcNetWeight > availableQty) {
           if (activePledgedQty > 0 || remainingQtyDb > availableQty) {
-            toast.error('Outward not allowed. This quantity is currently pledged and locked. Release the pledge before creating outward.');
+            reportValidationError('Outward not allowed. This quantity is currently pledged and locked. Release the pledge before creating outward.');
           } else {
-            toast.error(`Quantity exceeds available stock (${availableQty.toFixed(2)} KG) for inward ${item.inwardId.slice(-4)}`);
+            reportValidationError(`Quantity exceeds available stock (${availableQty.toFixed(2)} KG) for inward ${item.inwardId.slice(-4)}`);
           }
           return;
         }
@@ -930,39 +1390,83 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
             gradingChargeType: item.gradingChargeType,
             gradingRate: item.gradingRate,
             gradingCharge: calculatedGradingCharge,
+            ...draftVerification,
           });
         }
       }
     }
 
     setLoading(true);
-    try {
-      const activeClientId = isCarryOver ? clientIds[0] : clientId;
-      const clientModel = warehouses.some((w: any) => w._id === activeClientId) ? 'ColdWarehouse' : 'Client';
-      
-      const payloadItems = itemsPayload.map(ip => {
-        const itemClientId = ip.clientId || activeClientId;
-        return {
-          ...ip,
-          clientId: itemClientId,
-          clientModel: warehouses.some((w: any) => w._id === itemClientId) ? 'ColdWarehouse' : 'Client',
-        };
-      });
+    const transactionId = sharedDraft?.transactionId || offlineMode?.draft?.transactionId || crypto.randomUUID();
+    const activeClientId = isCarryOver ? clientIds[0] : clientId;
+    const clientModel = warehouses.some((w: any) => w._id === activeClientId) ? 'ColdWarehouse' : 'Client';
+    const payloadItems = itemsPayload.map(ip => {
+      const itemClientId = ip.clientId || activeClientId;
+      return {
+        ...ip,
+        clientId: itemClientId,
+        clientModel: warehouses.some((w: any) => w._id === itemClientId) ? 'ColdWarehouse' : 'Client',
+      };
+    });
+    const payload = {
+      clientId: activeClientId,
+      clientModel,
+      date,
+      truckNo,
+      vehicleType: vehicleType === 'Other' ? vehicleTypeOther : vehicleType,
+      weighbridgeSlipNo,
+      weighbridgeCharge: weighbridgeCharge === '' ? undefined : weighbridgeCharge,
+      remarks,
+      note,
+      items: payloadItems,
+      isCarryOver,
+      carryOverClientId: isCarryOver ? carryOverClientId : undefined,
+      carryOverClientName: isCarryOver ? clients.find(c => c._id === carryOverClientId)?.name : undefined,
+      ...(offlineMode || sharedDraft ? { offlineOwnerIds: isCarryOver ? clientIds : [clientId] } : {}),
+    };
 
+    if (sharedDraft) {
+      try {
+        if (isSavingSharedDraft) {
+          if (!onSaveSharedDraft) throw new Error('Draft editing is unavailable.');
+          await onSaveSharedDraft(payload);
+          toast.success('Draft changes saved.');
+        } else {
+          if (!onPostSharedDraft) throw new Error('Draft submission is unavailable.');
+          await onPostSharedDraft(payload);
+          toast.success(t('outward.outwardCreated'));
+          onSuccess();
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Unable to update this Draft.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    if (offlineMode) {
+      setLoading(true);
+      try {
+        const saved = await offlineMode.onSaveDraft(payload, transactionId);
+        if (saved) {
+          toast.success('Outward saved on this device as a Draft. Submit it when ready.');
+          onSuccess();
+        }
+      } catch (queueError) {
+        console.error('Unable to save the outward draft offline:', queueError);
+        toast.error(queueError instanceof Error ? queueError.message : t('outward.somethingWentWrong'));
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    try {
       const res = await createBatchColdOutwards({
-        clientId: activeClientId,
-        clientModel,
-        date,
-        truckNo,
-        vehicleType: vehicleType === 'Other' ? vehicleTypeOther : vehicleType,
-        weighbridgeSlipNo,
-        weighbridgeCharge: weighbridgeCharge === '' ? undefined : weighbridgeCharge,
-        remarks,
-        note,
-        items: payloadItems,
-        isCarryOver,
-        carryOverClientId: isCarryOver ? carryOverClientId : undefined,
-        carryOverClientName: isCarryOver ? clients.find(c => c._id === carryOverClientId)?.name : undefined
+        ...payload,
+        offlineTransactionId: transactionId,
+        batchId: transactionId,
       });
 
       if (res.success) {
@@ -972,16 +1476,35 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         toast.error(res.error || t('outward.saveFailed'));
       }
     } catch (err) {
-      toast.error(t('outward.somethingWentWrong'));
+      try {
+        const userId = session?.user?.id;
+        if (!userId) throw new Error('Offline authorization is unavailable for this account.');
+        await enqueueOfflineTransaction({
+          transactionId,
+          userId,
+          type: 'COLD_OUTWARD',
+          payload: {
+            ...payload,
+          },
+          status: 'DRAFT',
+        });
+        toast.success('Outward saved on this device as a Draft. Submit it when ready.');
+        onSuccess();
+      } catch (queueError) {
+        console.error('Unable to queue the outward transaction offline:', queueError);
+        toast.error(queueError instanceof Error ? queueError.message : t('outward.somethingWentWrong'));
+      }
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-4 p-6 border rounded-lg bg-slate-50">
+    <form ref={formRef} onSubmit={handleSubmit} className="space-y-4 p-6 border rounded-lg bg-slate-50">
       <div className="flex justify-between items-center border-b pb-2">
-        <h3 className="font-semibold text-lg">{t('outward.newTransaction')}</h3>
+        <h3 className="font-semibold text-lg">
+          {sharedDraft ? 'Edit synchronized outward Draft' : offlineMode?.draft ? 'Resume outward draft' : t('outward.newTransaction')}
+        </h3>
         <Button
           type="button"
           variant="outline"
@@ -993,6 +1516,21 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
           Scan Receipt QR
         </Button>
       </div>
+      {offlineQrMessage && (
+        <p role="status" className="rounded border border-blue-200 bg-blue-50 p-2 text-sm text-blue-900">
+          {offlineQrMessage}
+        </p>
+      )}
+      {offlineValidationMessage && (
+        <p role="alert" className="rounded border border-rose-200 bg-rose-50 p-2 text-sm text-rose-900">
+          {offlineValidationMessage}
+        </p>
+      )}
+      {sharedDraft?.status === 'CONFLICT' && (
+        <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-2 text-sm font-medium text-orange-900">
+          Resolve this Draft&apos;s Lot No. conflict before submitting it.
+        </p>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="space-y-2 flex flex-col justify-start pt-1">
@@ -1287,7 +1825,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                         className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                       />
                       <span className="text-sm text-slate-700">
-                        LOT: {inw.lotNo || '-'} | Receipt: {inw.receiptNumber || '-'} | {inw.date ? new Date(inw.date).toLocaleDateString('en-GB') : ''} | {inw.commodityId?.name}{inw.commodityId?.type ? `(${inw.commodityId.type})` : ''}{inw.commodityId?.unit ? ` [${inw.commodityId.unit}${inw.commodityId.siUnit ? ` / ${inw.commodityId.siUnit}` : ''}]` : ''} | Avail: {(inw.availableQty !== undefined ? inw.availableQty : (inw.remainingQuantityKg ?? inw.quantityKg)).toFixed(2)} KG / {(inw.availableBags !== undefined ? inw.availableBags : (inw.remainingBagsCount ?? inw.bagsCount ?? 0))} Bags
+                        LOT: {inw.lotNo || '-'} | Receipt: {inw.receiptNumber || '-'} | {inw.date ? new Date(inw.date).toLocaleDateString('en-GB') : ''} | {offlineMode ? formatOfflineCommodityDisplay(inw) : <>{inw.commodityId?.name}{inw.commodityId?.type ? `(${inw.commodityId.type})` : ''}</>}{inw.commodityId?.unit ? ` [${inw.commodityId.unit}${inw.commodityId.siUnit ? ` / ${inw.commodityId.siUnit}` : ''}]` : ''} | Avail: {(inw.availableQty !== undefined ? inw.availableQty : (inw.remainingQuantityKg ?? inw.quantityKg)).toFixed(2)} KG / {(inw.availableBags !== undefined ? inw.availableBags : (inw.remainingBagsCount ?? inw.bagsCount ?? 0))} Bags
                         {(inw.pledgedQuantity || 0) > 0 && (
                           <span className="text-amber-600 font-semibold ml-1.5">[Pledged: {Number(inw.pledgedQuantity).toFixed(2)} KG]</span>
                         )}
@@ -1431,15 +1969,26 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
             </Button>
 
             <h4 className="font-semibold mb-4 text-slate-700 flex flex-wrap items-center gap-2">
-              <span>Item {index + 1}: {item.inward.commodityId?.name}{item.inward.commodityId?.type ? ` (${item.inward.commodityId.type})` : ''}</span>
+              <span>
+                Item {index + 1}:{' '}
+                {offlineMode
+                  ? formatOfflineCommodityDisplay(item.inward)
+                  : `${item.inward.commodityId?.name}${item.inward.commodityId?.type ? ` (${item.inward.commodityId.type})` : ''}`}
+              </span>
               {item.inward.commodityId?.unit && (
                 <span className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-normal border border-slate-200">
                   Unit: {item.inward.commodityId.unit} {item.inward.commodityId.siUnit ? `| SI: ${item.inward.commodityId.siUnit}` : ''}
                 </span>
               )}
-              <span className="text-slate-500 font-normal">
-                - {(item.inward.availableAllocations || [{ chamberName: item.inward.chamberName, chamberNo: item.inward.chamberNo, floorName: item.inward.floorName, floorNo: item.inward.floorNo, stackName: item.inward.stackName, stackNo: item.inward.stackNo }]).map((a: any) => formatLocation(a, item.inward._id)).join(', ')} (Available Weight: {(Number(item.inward.availableQty !== undefined ? item.inward.availableQty : remainingQtyDb) || 0).toFixed(2)} KG | Available Bags: {item.inward.availableBags !== undefined ? item.inward.availableBags : (item.inward.remainingBagsCount ?? item.inward.bagsCount ?? 0)})
-              </span>
+              {(() => {
+                const headerWarehouseName = resolveInwardWarehouseName(item.inward);
+                const formattedLocations = (item.inward.availableAllocations || [{ chamberName: item.inward.chamberName, chamberNo: item.inward.chamberNo, floorName: item.inward.floorName, floorNo: item.inward.floorNo, stackName: item.inward.stackName, stackNo: item.inward.stackNo }]).map((a: any) => formatLocation(a, item.inward._id)).join(', ');
+                return (
+                  <span className="text-slate-500 font-normal">
+                    - {headerWarehouseName ? `${headerWarehouseName} · ` : ''}{formattedLocations} (Available Weight: {(Number(item.inward.availableQty !== undefined ? item.inward.availableQty : remainingQtyDb) || 0).toFixed(2)} KG | Available Bags: {item.inward.availableBags !== undefined ? item.inward.availableBags : (item.inward.remainingBagsCount ?? item.inward.bagsCount ?? 0)})
+                  </span>
+                );
+              })()}
               {(item.inward.pledgedQuantity || 0) > 0 && (
                 <span className="text-xs bg-amber-50 text-amber-700 px-2 py-0.5 rounded font-semibold border border-amber-200">
                   Pledged & Locked: {Number(item.inward.pledgedQuantity).toFixed(2)} KG
@@ -1455,6 +2004,10 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-slate-500 uppercase">LOT No.</label>
                 <div className="text-sm font-medium text-slate-800">{item.inward.lotNo || '-'}</div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-500 uppercase">Warehouse</label>
+                <div className="text-sm font-medium text-slate-800">{resolveInwardWarehouseName(item.inward) || '-'}</div>
               </div>
             </div>
 
@@ -1475,7 +2028,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                   {item.inward.availableAllocations.map((alloc: any) => {
                     const allocKey = `${alloc.chamberName || alloc.chamberNo}_${alloc.floorNo}_${alloc.stackNo}`;
                     const stackSel = item.stackSelections?.[allocKey] || { selected: false, outwardWeight: alloc.availableQty, bagsCount: alloc.bagsCount, jin: 0, mixed: 0 };
-                    const warehouseName = item.inward.warehouseId?.name || 'Warehouse';
+                    const warehouseName = resolveInwardWarehouseName(item.inward, alloc) || 'Warehouse';
                     const locationLabel = `${warehouseName} → ${alloc.chamberName || formatChamberName(null, alloc.chamberNo)} / ${alloc.floorName || formatFloorName(null, alloc.floorNo)} / ${alloc.stackName || `Stack ${alloc.stackNo}`}`;
 
                     return (
@@ -1484,6 +2037,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                           <label className="flex items-center gap-2.5 cursor-pointer select-none">
                             <input
                               type="checkbox"
+                              aria-label={`Use stack ${alloc.stackNo}`}
                               checked={stackSel.selected || false}
                               onChange={(e) => handleStackSelectionChange(item.inwardId, allocKey, 'selected', e.target.checked)}
                               className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
@@ -1506,6 +2060,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                               <label className="text-xs font-semibold text-blue-700">Weight (KG) *</label>
                               <ColdNumberInput
                                 required
+                                aria-label={`Outward weight for stack ${alloc.stackNo}`}
                                 min="0"
                                 max={alloc.availableQty}
                                 step="0.01"
@@ -1517,6 +2072,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                             <div className="space-y-1">
                               <label className="text-xs font-medium text-slate-700">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'large')}</label>
                               <ColdNumberInput
+                                aria-label={`Large bags for stack ${alloc.stackNo}`}
                                 min="0"
                                 value={stackSel.bagsCount ?? ''}
                                 onChange={(val) => handleStackSelectionChange(item.inwardId, allocKey, 'bagsCount', val ? Number(val) : null)}
@@ -1525,6 +2081,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                             <div className="space-y-1">
                               <label className="text-xs font-medium text-slate-700">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'small')}</label>
                               <ColdNumberInput
+                                aria-label={`Small bags for stack ${alloc.stackNo}`}
                                 min="0"
                                 value={stackSel.jin ?? ''}
                                 onChange={(val) => handleStackSelectionChange(item.inwardId, allocKey, 'jin', val ? Number(val) : null)}
@@ -1533,6 +2090,7 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                             <div className="space-y-1">
                               <label className="text-xs font-medium text-slate-700">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'mixed')}</label>
                               <ColdNumberInput
+                                aria-label={`Mixed bags for stack ${alloc.stackNo}`}
                                 min="0"
                                 value={stackSel.mixed ?? ''}
                                 onChange={(val) => handleStackSelectionChange(item.inwardId, allocKey, 'mixed', val ? Number(val) : null)}
@@ -1565,22 +2123,22 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
                 <div className="grid grid-cols-1 gap-4 mb-4">
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-green-700">Weight (KG) *</label>
-                    <ColdNumberInput required min="0" step="0.01" value={item.outwardWeight ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'outwardWeight', val ? Number(val) : null)} />
+                    <ColdNumberInput aria-label="Outward weight" required min="0" step="0.01" value={item.outwardWeight ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'outwardWeight', val ? Number(val) : null)} />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-blue-600">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'large')}</label>
-                    <ColdNumberInput required min="0" value={item.bagsCount ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'bagsCount', val ? Number(val) : null)} />
+                    <ColdNumberInput aria-label="Large bags" required min="0" value={item.bagsCount ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'bagsCount', val ? Number(val) : null)} />
                   </div>
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-blue-600">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'small')}</label>
-                    <ColdNumberInput min="0" value={item.jin ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'jin', val ? Number(val) : null)} />
+                    <ColdNumberInput aria-label="Small bags" min="0" value={item.jin ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'jin', val ? Number(val) : null)} />
                   </div>
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-blue-600">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'mixed')}</label>
-                    <ColdNumberInput min="0" value={item.mixed ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'mixed', val ? Number(val) : null)} />
+                    <ColdNumberInput aria-label="Mixed bags" min="0" value={item.mixed ?? ''} onChange={(val) => handleItemChange(item.inwardId, 'mixed', val ? Number(val) : null)} />
                   </div>
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-green-700">{getDynamicUnitLabel(item.inward.unit || item.inward.commodityId?.unit || 'KG', 'total')}</label>
@@ -1759,10 +2317,44 @@ export default function ColdOutwardForm({ clients, commodities, warehouses, onSu
         );
       })}
 
-      <div className="flex justify-end gap-2 pt-4">
-        <Button type="submit" variant="destructive" disabled={loading || selectedItems.length === 0}>
-          {loading ? t('outward.saving') : t('outward.saveOutward')}
-        </Button>
+      <div className="flex flex-wrap items-center justify-end gap-2 pt-4">
+        {!sharedDraft && !offlineMode && canAdd && !canPost && (
+          <p className="text-xs text-amber-700 mr-auto">
+            Post permission is disabled. You cannot submit new outward transactions directly.
+          </p>
+        )}
+        {sharedDraft && canEdit && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={loading || selectedItems.length === 0}
+            onClick={() => {
+              saveDraftRequested.current = true;
+              formRef.current?.requestSubmit();
+            }}
+          >
+            Save Draft Changes
+          </Button>
+        )}
+        {(sharedDraft
+          ? canPost
+          : offlineMode
+            ? (offlineMode.draft ? canEdit : canAdd)
+            : (canAdd && canPost)) && (
+          <Button
+            type="submit"
+            variant="destructive"
+            disabled={loading || selectedItems.length === 0 || sharedDraft?.status === 'CONFLICT'}
+          >
+            {loading
+              ? t('outward.saving')
+              : sharedDraft
+                ? 'Submit Draft'
+              : offlineMode
+                ? offlineMode.draft ? 'Save Draft Changes' : 'Save Outward Draft'
+                : t('outward.saveOutward')}
+          </Button>
+        )}
       </div>
 
       <OutwardQRScannerModal

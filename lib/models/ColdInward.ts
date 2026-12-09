@@ -67,10 +67,13 @@ export interface IColdInward extends Document {
   referencePersons?: IReferencePerson[];
   date: Date;
   batchId?: string;
+  offlineTransactionId?: string;
   userId?: mongoose.Types.ObjectId;
   userEmail?: string;
   villageName?: string;
   lotNo?: string;
+  lotNoNormalized?: string;
+  seasonKey?: string;
   largeBag?: number;
   smallBag?: number;
   createdAt: Date;
@@ -146,10 +149,13 @@ const ColdInwardSchema: Schema = new Schema(
     referencePersons: [ReferencePersonSchema],
     date: { type: Date, default: Date.now },
     batchId: { type: String, required: false },
+    offlineTransactionId: { type: String, required: false },
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: false },
     userEmail: { type: String, required: false },
     villageName: { type: String, required: false },
     lotNo: { type: String, required: true },
+    lotNoNormalized: { type: String, required: false },
+    seasonKey: { type: String, required: false },
     largeBag: { type: Number, required: false },
     smallBag: { type: Number, required: false },
   },
@@ -164,6 +170,15 @@ ColdInwardSchema.index({ clientId: 1, date: -1 });
 ColdInwardSchema.index({ warehouseId: 1, clientId: 1, date: -1 });
 ColdInwardSchema.index({ receiptNumber: 1 });
 ColdInwardSchema.index({ lotNo: 1 });
+ColdInwardSchema.index(
+  { warehouseId: 1, clientId: 1, seasonKey: 1, lotNoNormalized: 1 },
+  {
+    name: 'unique_cold_inward_lot_scope',
+    unique: true,
+    partialFilterExpression: { lotNoNormalized: { $type: 'string' } },
+  },
+);
+ColdInwardSchema.index({ offlineTransactionId: 1 }, { unique: true, sparse: true });
 
 const ColdInward: Model<IColdInward> =
   mongoose.models.ColdInward || mongoose.model<IColdInward>('ColdInward', ColdInwardSchema);

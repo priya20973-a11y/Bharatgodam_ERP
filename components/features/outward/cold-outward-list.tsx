@@ -21,7 +21,9 @@ import {
   ArrowDown, 
   ChevronLeft, 
   ChevronRight, 
-  X 
+  X,
+  FileEdit,
+  Trash2,
 } from 'lucide-react';
 import { getDynamicUnitLabel } from '@/lib/utils';
 import { Button } from "@/components/ui/button";
@@ -29,12 +31,77 @@ import { useColdTranslation } from '@/components/providers/cold-language-provide
 import { Badge } from '@/components/ui/badge';
 import SearchInwardModal from './search-inward-modal';
 import SearchLotModal from './search-lot-modal';
+import type { OfflineDraftSyncCounts, OfflineTransaction } from '@/lib/offline-db';
 
 interface ColdOutwardListProps {
   outwards: any[];
+  draftTransactions?: OfflineTransaction[];
+  syncCounts?: OfflineDraftSyncCounts;
+  clients?: NamedRecord[];
+  commodities?: NamedRecord[];
+  warehouses?: NamedRecord[];
+  onEditDraft?: (draft: OfflineTransaction) => void;
+  onDeleteDraft?: (draft: OfflineTransaction) => void;
+  canEdit?: boolean;
+  canDelete?: boolean;
+  canPost?: boolean;
 }
 
-export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
+type OutwardDashboardTab = 'ALL' | 'POSTED' | 'DRAFTS' | 'PENDING' | 'SYNCED';
+
+interface OutwardDraftItem {
+  inward?: {
+    commodityId?: unknown;
+    lotNo?: string;
+  };
+  clientId?: unknown;
+  commodityId?: unknown;
+  commodityName?: string;
+  variety?: string;
+  lotNo?: string;
+  warehouseId?: unknown;
+  chamberName?: string;
+  chamberNo?: string | number;
+  floorName?: string;
+  floorNo?: string | number;
+  stackName?: string;
+  stackNo?: string | number;
+  gradingType?: string;
+  grade?: string;
+  quantityKg?: number | string;
+  netWeight?: number | string;
+  bagsCount?: number | string;
+  totalBags?: number | string;
+}
+
+interface OutwardDraftPayload {
+  clientId?: unknown;
+  carryOverClientName?: string;
+  warehouseId?: unknown;
+  items?: OutwardDraftItem[];
+}
+
+interface NamedRecord {
+  _id?: unknown;
+  id?: unknown;
+  name?: string;
+  type?: string;
+  variety?: string;
+}
+
+export default function ColdOutwardList({
+  outwards,
+  draftTransactions = [],
+  syncCounts,
+  clients = [],
+  commodities = [],
+  warehouses = [],
+  onEditDraft,
+  onDeleteDraft,
+  canEdit = true,
+  canDelete = true,
+  canPost = true,
+}: ColdOutwardListProps) {
   const { t, formatNumber } = useColdTranslation();
 
   const [currentPage, setCurrentPage] = useState(1);
@@ -51,6 +118,7 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
 
   // Lot No search state
   const [lotSearchQuery, setLotSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<OutwardDashboardTab>('ALL');
 
   const toggleDateSort = () => {
     setDateSortOrder(prev => (prev === 'desc' ? 'asc' : 'desc'));
@@ -113,6 +181,120 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
     const start = (currentPage - 1) * itemsPerPage;
     return processedOutwards.slice(start, start + itemsPerPage);
   }, [processedOutwards, currentPage, itemsPerPage]);
+
+  const draftRows = useMemo(() => draftTransactions
+    .filter((transaction) =>
+      !transaction.deleted &&
+      !transaction.serverSubmitted &&
+      transaction.status === 'DRAFT',
+    )
+    .map((transaction) => {
+      const payload = transaction.payload as OutwardDraftPayload;
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const firstItem = items[0] || {};
+      const resolveName = (reference: unknown, records: NamedRecord[]) => {
+        const referenceObject = reference && typeof reference === 'object'
+          ? reference as NamedRecord
+          : undefined;
+        if (referenceObject?.name) return referenceObject.name;
+        const referenceId = referenceObject?._id || referenceObject?.id || reference;
+        return records.find((record) => String(record._id) === String(referenceId))?.name || '';
+      };
+      const uniqueValues = (values: string[]) => [...new Set(values.filter(Boolean))].join(', ');
+      const clientName = payload.carryOverClientName ||
+        resolveName(payload.clientId, clients) ||
+        resolveName(firstItem.clientId, clients) ||
+        (transaction.remotePendingOnly ? 'Pending from another device' : '-');
+      const commodity = uniqueValues(items.map((item) => {
+        const reference = item.commodityId || item.inward?.commodityId;
+        const name = resolveName(reference, commodities) || item.commodityName || '';
+        const referenceObject = reference && typeof reference === 'object'
+          ? reference as NamedRecord
+          : undefined;
+        const variety = item.variety || referenceObject?.type || referenceObject?.variety || '';
+        return name ? `${name}${variety ? ` (${variety})` : ''}` : '';
+      }));
+      const lotNo = uniqueValues(items.map((item) =>
+        String(item.lotNo || item.inward?.lotNo || ''),
+      ));
+      const warehouse = resolveName(firstItem.warehouseId || payload.warehouseId, warehouses);
+      const chamber = uniqueValues(items.map((item) =>
+        String(item.chamberName || item.chamberNo || ''),
+      ));
+      const floor = uniqueValues(items.map((item) =>
+        String(item.floorName || item.floorNo || ''),
+      ));
+      const stack = uniqueValues(items.map((item) =>
+        String(item.stackName || item.stackNo || ''),
+      ));
+      const grade = uniqueValues(items.map((item) =>
+        String(item.gradingType || item.grade || ''),
+      ));
+      const quantity = items.reduce((sum: number, item) =>
+        sum + Number(item.quantityKg || item.netWeight || 0), 0);
+      const units = items.reduce((sum: number, item) =>
+        sum + Number(item.bagsCount || item.totalBags || 0), 0);
+      const createdAt = new Date(transaction.createdAt);
+      const status = transaction.remotePendingOnly
+        ? 'Pending Sync'
+        : transaction.draftSyncState === 'SYNCING'
+          ? 'Syncing'
+          : transaction.draftSyncState === 'FAILED'
+            ? 'Sync failed'
+            : transaction.draftSyncState === 'SYNCED'
+              ? 'Synced'
+              : 'Pending Sync';
+
+      return {
+        transaction,
+        clientName,
+        commodity: commodity || '-',
+        lotNo: lotNo || '-',
+        warehouse: warehouse || '-',
+        chamber: chamber || '-',
+        floor: floor || '-',
+        stack: stack || '-',
+        grade: grade || '-',
+        quantity,
+        units,
+        createdAt,
+        status,
+      };
+    })
+    .filter((row) =>
+      (!clientSearchQuery.trim() || row.clientName.toLowerCase().includes(clientSearchQuery.trim().toLowerCase())) &&
+      (!lotSearchQuery.trim() || row.lotNo.toLowerCase().includes(lotSearchQuery.trim().toLowerCase())),
+    ), [draftTransactions, clients, commodities, warehouses, clientSearchQuery, lotSearchQuery]);
+
+  const localPendingCount = new Set(draftTransactions
+    .filter((transaction) =>
+      !transaction.deleted &&
+      !transaction.serverSubmitted &&
+      transaction.status === 'DRAFT' &&
+      transaction.draftSyncState !== 'SYNCED',
+    )
+    .map((transaction) => transaction.transactionId)).size;
+  const localSyncedCount = new Set(draftTransactions
+    .filter((transaction) =>
+      !transaction.deleted &&
+      !transaction.serverSubmitted &&
+      transaction.status === 'DRAFT' &&
+      transaction.draftSyncState === 'SYNCED',
+    )
+    .map((transaction) => transaction.transactionId)).size;
+  const counts = {
+    drafts: syncCounts?.drafts ?? new Set(draftTransactions
+      .filter((transaction) => !transaction.deleted && !transaction.serverSubmitted && transaction.status === 'DRAFT')
+      .map((transaction) => transaction.transactionId)).size,
+    pending: syncCounts?.pending ?? localPendingCount,
+    synced: syncCounts?.synced ?? localSyncedCount,
+  };
+  const visibleDraftRows = draftRows.filter((row) => {
+    if (activeTab === 'PENDING') return row.transaction.draftSyncState !== 'SYNCED';
+    if (activeTab === 'SYNCED') return row.transaction.draftSyncState === 'SYNCED' && !row.transaction.remotePendingOnly;
+    return activeTab === 'ALL' || activeTab === 'DRAFTS';
+  });
+  const shownPosted = activeTab === 'ALL' || activeTab === 'POSTED' ? paginatedOutwards : [];
 
   const exportCsv = () => {
     const headers = [
@@ -178,6 +360,33 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
 
   return (
     <div className="space-y-4">
+      <div role="tablist" aria-label="Outward transaction status" className="flex flex-wrap gap-2">
+        {([
+          { id: 'ALL', label: 'All', count: outwards.length + counts.drafts },
+          { id: 'POSTED', label: 'Posted', count: outwards.length },
+          { id: 'DRAFTS', label: 'Drafts', count: counts.drafts },
+          { id: 'PENDING', label: 'Pending Sync', count: counts.pending },
+          { id: 'SYNCED', label: 'Synced', count: counts.synced },
+        ] as Array<{ id: OutwardDashboardTab; label: string; count: number }>).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            onClick={() => {
+              setActiveTab(tab.id);
+              setCurrentPage(1);
+            }}
+            className={`rounded-md border px-3 py-1.5 text-sm font-semibold transition-colors ${
+              activeTab === tab.id
+                ? 'border-slate-900 bg-slate-900 text-white'
+                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            {tab.label} <span className="ml-1">{tab.count}</span>
+          </button>
+        ))}
+      </div>
       <div className="flex justify-between items-center flex-wrap gap-4">
         <div className="flex items-center space-x-2">
           <input 
@@ -198,9 +407,11 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
           <Button onClick={() => setIsSearchModalOpen(true)} variant="secondary" size="sm">
             <Search className="mr-2 h-4 w-4" /> Search Inward
           </Button>
-          <Button onClick={exportCsv} variant="outline" size="sm">
-            <Download className="mr-2 h-4 w-4" /> Export CSV
-          </Button>
+          {(activeTab === 'ALL' || activeTab === 'POSTED') && (
+            <Button onClick={exportCsv} variant="outline" size="sm">
+              <Download className="mr-2 h-4 w-4" /> Export CSV
+            </Button>
+          )}
         </div>
       </div>
       
@@ -322,13 +533,14 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
             <TableHead className="font-semibold align-middle">{t('inward.grade')}</TableHead>
             <TableHead className="text-right font-semibold align-middle">Qty (KG)</TableHead>
             <TableHead className="text-right font-semibold align-middle">Units</TableHead>
+            <TableHead className="font-semibold align-middle">Status</TableHead>
             <TableHead className="text-right font-semibold align-middle">{t('outward.actions')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {processedOutwards.length === 0 ? (
+          {shownPosted.length === 0 && visibleDraftRows.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={12} className="h-24 text-center text-slate-500">
+              <TableCell colSpan={13} className="h-24 text-center text-slate-500">
                 {(clientSearchQuery || lotSearchQuery) ? (
                   <div className="flex flex-col items-center justify-center gap-2">
                     <p>
@@ -356,7 +568,8 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
               </TableCell>
             </TableRow>
           ) : (
-            paginatedOutwards.map((w) => {
+            <>
+            {shownPosted.map((w) => {
               const commodityDisplay = w.commodityId ? `${w.commodityId.name} (${w.commodityId.type})` : t('clients.unknown');
               
               const printUrl = (w.isBatch && w.batchId)
@@ -461,6 +674,9 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
                   </TableCell>
                   <TableCell className="text-right font-medium text-slate-900">{formatNumber(w.quantityKg)} KG</TableCell>
                   <TableCell className="text-right text-slate-700">{formatNumber(w.bagsCount)} {getDynamicUnitLabel(w.unit || w.commodityId?.unit || 'KG', 'plural')}</TableCell>
+                  <TableCell>
+                    <Badge className="bg-emerald-800 text-white">Posted</Badge>
+                  </TableCell>
                   <TableCell className="text-right">
                     <a 
                       href={printUrl} 
@@ -475,13 +691,82 @@ export default function ColdOutwardList({ outwards }: ColdOutwardListProps) {
                   </TableCell>
                 </TableRow>
               );
-            })
+            })}
+            {visibleDraftRows.map((row) => {
+              const { transaction } = row;
+              const dateIsValid = !Number.isNaN(row.createdAt.getTime());
+              const statusClass = row.status === 'Synced'
+                ? 'bg-yellow-700 text-white'
+                : row.status === 'Syncing'
+                  ? 'bg-blue-800 text-white'
+                  : row.status === 'Sync failed'
+                    ? 'bg-red-800 text-white'
+                    : 'bg-orange-800 text-white';
+
+              return (
+                <TableRow
+                  key={`draft-${transaction.transactionId}`}
+                  className="bg-yellow-50 border-l-4 border-dashed border-yellow-700"
+                >
+                  <TableCell className="text-slate-700">
+                    {dateIsValid ? format(row.createdAt, 'dd MMM yyyy') : '-'}
+                  </TableCell>
+                  <TableCell className="font-medium text-slate-950">
+                    {row.clientName}
+                    <div className="text-xs font-normal text-slate-700 mt-0.5">
+                      {transaction.remotePendingOnly
+                        ? 'Payload awaits confirmation on its source device'
+                        : `Offline Draft · ${transaction.deviceId ? `Device ${transaction.deviceId.slice(-4).toUpperCase()}` : 'this device'}`}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-slate-800">{row.commodity}</TableCell>
+                  <TableCell className="font-semibold text-slate-950">{row.lotNo}</TableCell>
+                  <TableCell className="text-slate-800">{row.warehouse}</TableCell>
+                  <TableCell className="text-right text-slate-800">{row.chamber}</TableCell>
+                  <TableCell className="text-right text-slate-800">{row.floor}</TableCell>
+                  <TableCell className="text-right text-slate-800">{row.stack}</TableCell>
+                  <TableCell className="text-slate-800">{row.grade}</TableCell>
+                  <TableCell className="text-right font-medium text-slate-950">{formatNumber(row.quantity)} KG</TableCell>
+                  <TableCell className="text-right text-slate-800">{formatNumber(row.units)}</TableCell>
+                  <TableCell>
+                    <Badge className={statusClass}>{row.status}</Badge>
+                    {transaction.draftSyncError && (
+                      <p className="mt-1 max-w-48 text-xs text-red-900">{transaction.draftSyncError}</p>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex min-w-32 justify-end gap-1">
+                      {(canEdit || (!canEdit && canPost && transaction.draftSyncState === 'SYNCED')) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={transaction.remotePendingOnly}
+                          onClick={() => onEditDraft?.(transaction)}
+                        >
+                          <FileEdit className="mr-1 h-3.5 w-3.5" /> {canEdit ? 'Edit' : 'Post'}
+                        </Button>
+                      )}
+                      {canDelete && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => onDeleteDraft?.(transaction)}
+                        >
+                          <Trash2 className="mr-1 h-3.5 w-3.5" /> Delete
+                        </Button>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            </>
           )}
         </TableBody>
       </Table>
       </div>
 
-      {totalItems > 0 && (
+      {(activeTab === 'ALL' || activeTab === 'POSTED') && totalItems > 0 && (
         <div className="flex flex-col sm:flex-row items-center justify-between gap-4 py-2 px-1 text-sm text-slate-600">
           <div className="flex items-center gap-2">
             <span className="text-xs text-slate-600">Rows per page:</span>

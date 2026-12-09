@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { useSession } from 'next-auth/react';
 import { createColdInwardBulk, getStackAvailableCapacity, getMultipleStackCapacities, saveColdInwardDraft } from '@/app/actions/cold-inward-actions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -15,6 +16,10 @@ import { Trash2, Plus, QrCode, Camera, Upload } from 'lucide-react';
 import { getDynamicUnitLabel } from '@/lib/utils';
 import StackQRScannerModal from './stack-qr-scanner-modal';
 import { formatChamberName, formatFloorName } from '@/lib/utils/cold-naming';
+import { enqueueOfflineTransaction, getOfflineDeviceId } from '@/lib/offline-db';
+import type { SharedOfflineDraft } from '@/lib/offline-db';
+import { normalizeInwardStackLocations } from '@/lib/cold-inward-form-prefill';
+import { getInwardStackEntryMode, resolveColdInwardStackQr } from '@/lib/cold-inward-stack-qr';
 
 interface ColdInwardFormProps {
   clients: any[];
@@ -23,10 +28,30 @@ interface ColdInwardFormProps {
   onSuccess: () => void;
   prefillData?: any;
   draftId?: string;
+  sharedDraft?: SharedOfflineDraft;
+  onSaveSharedDraft?: (payload: Record<string, unknown>) => Promise<void>;
+  onPostSharedDraft?: (payload: Record<string, unknown>) => Promise<void>;
+  canAdd?: boolean;
+  canEdit?: boolean;
+  canPost?: boolean;
 }
 
-export default function ColdInwardForm({ clients, commodities, warehouses, onSuccess, prefillData, draftId }: ColdInwardFormProps) {
+export default function ColdInwardForm({
+  clients,
+  commodities,
+  warehouses,
+  onSuccess,
+  prefillData,
+  draftId,
+  sharedDraft,
+  onSaveSharedDraft,
+  onPostSharedDraft,
+  canAdd = true,
+  canEdit = true,
+  canPost = true,
+}: ColdInwardFormProps) {
   const { t } = useColdTranslation();
+  const { data: session } = useSession();
   const [loading, setLoading] = useState(false);
 
   // Local clients state for inline creation
@@ -38,7 +63,9 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
   }, [clients]);
 
   // Allocation Mode & Stack QR Scanner State
-  const [allocationMode, setAllocationMode] = useState<'MANUAL' | 'SCAN_QR'>('MANUAL');
+  const [allocationMode, setAllocationMode] = useState<'MANUAL' | 'SCAN_QR'>(() =>
+    getInwardStackEntryMode(prefillData),
+  );
   const [scanningTarget, setScanningTarget] = useState<{ cIdx: number; sIdx: number } | null>(null);
   const [initialModalTab, setInitialModalTab] = useState<'camera' | 'upload'>('camera');
   const [isStackScannerOpen, setIsStackScannerOpen] = useState(false);
@@ -46,7 +73,8 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
   // Common Fields
   const [common, setCommon] = useState({
     date: prefillData?.common?.date || new Date().toISOString().split('T')[0],
-    warehouseId: prefillData?.common?.warehouseId || '',
+    warehouseId: prefillData?.common?.warehouseId ||
+      (warehouses.length === 1 ? String(warehouses[0]._id) : ''),
     truckNo: prefillData?.common?.truckNo || '',
     weighbridgeSlipNo: prefillData?.common?.weighbridgeSlipNo || '',
     seed: prefillData?.common?.seed || '',
@@ -60,7 +88,27 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
     commodityId: prefillData?.common?.commodityId || '',
   });
 
-  const [clientSections, setClientSections] = useState<any[]>(prefillData?.clients || []);
+  const initialWarehouse = warehouses.find(
+    (warehouse) => String(warehouse._id) === String(prefillData?.common?.warehouseId || ''),
+  );
+  const [clientSections, setClientSections] = useState<any[]>(() =>
+    Array.isArray(prefillData?.clients)
+      ? prefillData.clients.map((client: any, clientIndex: number) => {
+        const clientKey = client.id || `client-${client.clientId || 'new'}-${clientIndex}`;
+        return {
+          ...client,
+          id: client.id || clientKey,
+          stacks: normalizeInwardStackLocations(
+            Array.isArray(client.stacks) ? client.stacks : [],
+            initialWarehouse,
+          ).map((stack: any, stackIndex: number) => ({
+            ...stack,
+            id: stack.id || `${clientKey}-stack-${stackIndex}`,
+          })),
+        };
+      })
+      : [],
+  );
   const [stackCapacities, setStackCapacities] = useState<Record<string, { availableCapacity: number, bufferCapacity: number } | null>>({});
 
   const selectedWarehouse = warehouses.find(w => w._id === common.warehouseId);
@@ -118,7 +166,7 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
     const initialStockType = clientDetails?.clientType === 'PURCHASE' ? 'Purchase' : 'Self';
     
     setClientSections([...clientSections, {
-      id: Date.now().toString(),
+      id: crypto.randomUUID(),
       clientId,
       commodityId: '',
       grade: '',
@@ -141,7 +189,7 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
       farmerName: '',
       farmerId: '',
       kataBharati: 0,
-      stacks: [{ id: Date.now().toString(), chamberNo: '', floorNo: '', stackNo: '', allocatedWeight: null, allocatedBags: null, stockType: initialStockType }],
+      stacks: [{ id: crypto.randomUUID(), chamberNo: '', floorNo: '', stackNo: '', allocatedWeight: null, allocatedBags: null, stockType: initialStockType }],
       referencePersons: [],
       qualityEntries: []
     }]);
@@ -176,7 +224,7 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
     const effectiveStockType = clientDetails?.clientType === 'PURCHASE' ? 'Purchase' : (clientData.stockType || 'Self');
     const stackStockType = effectiveStockType === 'Purchase' ? 'Purchase' : 'Self';
     
-    updated[clientIndex].stacks.push({ id: Date.now().toString(), chamberNo: '', floorNo: '', stackNo: '', allocatedWeight: null, allocatedBags: null, stockType: stackStockType });
+    updated[clientIndex].stacks.push({ id: crypto.randomUUID(), chamberNo: '', floorNo: '', stackNo: '', allocatedWeight: null, allocatedBags: null, stockType: stackStockType });
     setClientSections(updated);
   };
 
@@ -291,164 +339,49 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
       return;
     }
 
-    const trimmed = scannedText.trim();
-    let parsedWarehouseId: string | undefined = undefined;
-    let parsedChamber = '';
-    let parsedFloor = '';
-    let parsedStack = '';
-
-    try {
-      // 1. Key-Value text format (e.g. Chamber:A | Floor:F1 | Stack:48 or Chamber: Chamber 1, Floor: Ground, Stack: 3)
-      if (/Chamber\s*:/i.test(trimmed) || /Floor\s*:/i.test(trimmed) || /Stack\s*:/i.test(trimmed)) {
-        const chamberMatch = trimmed.match(/Chamber\s*:\s*([^|,;\n]+)/i);
-        if (chamberMatch) parsedChamber = chamberMatch[1].trim();
-
-        const floorMatch = trimmed.match(/Floor\s*:\s*([^|,;\n]+)/i);
-        if (floorMatch) parsedFloor = floorMatch[1].trim();
-
-        const stackMatch = trimmed.match(/Stack\s*:\s*([^|,;\n]+)/i);
-        if (stackMatch) parsedStack = stackMatch[1].trim();
-
-        const whMatch = trimmed.match(/(?:Warehouse|WH|WhId)\s*:\s*([^|,;\n]+)/i);
-        if (whMatch) parsedWarehouseId = whMatch[1].trim();
-      }
-      // 2. JSON format
-      else if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-        const json = JSON.parse(trimmed);
-        parsedWarehouseId = (json.warehouseId || json.wId || json.warehouse || '').toString();
-        parsedChamber = (json.chamberName || json.chamberNo || json.chamber || '').toString();
-        parsedFloor = (json.floorName || json.floorNo || json.floor || '').toString();
-        parsedStack = (json.stackName || json.stackNo || json.stack || '').toString();
-      }
-      // 3. URL format (/cold/stack/{warehouseId}/{chamberName}/{floorNo}/{stackNo})
-      else if (trimmed.includes('/cold/stack/')) {
-        const parts = trimmed.split('/cold/stack/')[1]?.split('/');
-        if (parts && parts.length >= 4) {
-          parsedWarehouseId = decodeURIComponent(parts[0]);
-          parsedChamber = decodeURIComponent(parts[1]);
-          parsedFloor = decodeURIComponent(parts[2]);
-          parsedStack = decodeURIComponent(parts[3]);
-        }
-      }
-      // 4. Delimited format (e.g. CWH-1001/A/F1/48 or A/F1/48)
-      else {
-        const parts = trimmed.split(/[\/|]/);
-        if (parts.length >= 4) {
-          parsedWarehouseId = parts[0].trim();
-          parsedChamber = parts[1].trim();
-          parsedFloor = parts[2].trim();
-          parsedStack = parts[3].trim();
-        } else if (parts.length === 3) {
-          parsedChamber = parts[0].trim();
-          parsedFloor = parts[1].trim();
-          parsedStack = parts[2].trim();
-        }
-      }
-    } catch (err) {
-      console.error('Failed to parse stack QR:', err);
-    }
-
-    if (!parsedChamber || !parsedFloor || !parsedStack) {
-      toast.error('Invalid Stack QR code format. QR must contain Chamber, Floor, and Stack details.');
+    const result = resolveColdInwardStackQr(scannedText, selectedWarehouse);
+    if (!result.success) {
+      toast.error(result.error);
       return;
     }
 
-    // Validate warehouse if included in QR
-    if (parsedWarehouseId) {
-      const warehouseMatches = 
-        selectedWarehouse._id?.toString() === parsedWarehouseId ||
-        (selectedWarehouse.warehouseId && selectedWarehouse.warehouseId.toLowerCase() === parsedWarehouseId.toLowerCase()) ||
-        (selectedWarehouse.name && selectedWarehouse.name.toLowerCase() === parsedWarehouseId.toLowerCase());
-
-      if (!warehouseMatches) {
-        toast.error(`Invalid QR: Belongs to warehouse "${parsedWarehouseId}". Currently selected warehouse is "${selectedWarehouse.name}".`);
-        return;
-      }
-    }
-
-    const cleanChamber = (str: string) => str.toLowerCase().replace(/^chamber\s*/i, '').trim();
-
-    // Match Chamber (supports custom names)
-    const chamber = selectedWarehouse.chambers?.find((c: any) => {
-      const cName = (c.name || '').trim().toLowerCase();
-      const cNo = c.chamberNo !== undefined ? c.chamberNo.toString() : '';
-      const search = parsedChamber.trim().toLowerCase();
-      const cleanSearch = cleanChamber(search);
-
-      return cName === search || 
-             cNo === search || 
-             cleanChamber(cName) === cleanSearch || 
-             cNo === cleanSearch;
-    });
-
-    if (!chamber) {
-      toast.error(`Chamber "${parsedChamber}" not found in warehouse "${selectedWarehouse.name}".`);
-      return;
-    }
-
-    const cleanFloor = (str: string) => str.toLowerCase().replace(/^floor\s*/i, '').trim();
-
-    // Match Floor in Chamber (supports custom names)
-    const floor = chamber.floors?.find((f: any) => {
-      const fName = (f.name || '').trim().toLowerCase();
-      const fNo = f.floorNo !== undefined ? f.floorNo.toString() : '';
-      const search = parsedFloor.trim().toLowerCase();
-      const cleanSearch = cleanFloor(search);
-
-      return fName === search || 
-             fNo === search || 
-             cleanFloor(fName) === cleanSearch || 
-             fNo === cleanSearch;
-    });
-
-    if (!floor) {
-      toast.error(`Floor "${parsedFloor}" not found in Chamber "${chamber.name || chamber.chamberNo}".`);
-      return;
-    }
-
-    const cleanStack = (str: string) => str.toLowerCase().replace(/^stack\s*/i, '').trim();
-
-    // Match Stack on Floor
-    const stackObj = floor.stacks?.find((s: any) => {
-      const sName = (s.name || '').trim().toLowerCase();
-      const sNo = s.stackNo !== undefined ? s.stackNo.toString() : '';
-      const search = parsedStack.trim().toLowerCase();
-      const cleanSearch = cleanStack(search);
-
-      return sName === search || 
-             sNo === search || 
-             cleanStack(sName) === cleanSearch || 
-             sNo === cleanSearch;
-    });
-
-    if (!stackObj) {
-      toast.error(`Stack "${parsedStack}" not found on Floor "${floor.name || floor.floorNo}".`);
-      return;
-    }
-
-    // Extract canonical field values matching SelectItem values
-    const chamberVal = (chamber.name || chamber.chamberNo).toString();
-    const floorVal = (floor.name || floor.floorNo).toString();
-    const stackVal = stackObj.stackNo.toString();
-
-    // Atomically populate Chamber, Floor, and Stack in one React state update
     updateStackFields(cIdx, sIdx, {
-      chamberNo: chamberVal,
-      floorNo: floorVal,
-      stackNo: stackVal
+      chamberNo: result.chamberNo,
+      floorNo: result.floorNo,
+      stackNo: result.stackNo,
+      stackQrText: scannedText.trim(),
     });
 
-    toast.success(`Scanned & Auto-Filled: Chamber ${chamber.name || chamber.chamberNo} → Floor ${floor.name || floor.floorNo} → Stack ${stackObj.stackNo}`);
+    toast.success(`Scanned & Auto-Filled: Chamber ${result.chamberLabel} → Floor ${result.floorLabel} → Stack ${result.stackLabel}`);
   };
 
   const handleSaveDraft = async () => {
+    const isEditingExistingDraft = Boolean(sharedDraft || draftId);
+    if (isEditingExistingDraft ? !canEdit : !canAdd) {
+      toast.error('You do not have permission to save this draft.');
+      return;
+    }
     if (!common.warehouseId) {
       toast.error('Warehouse is required for draft');
       return;
     }
     setLoading(true);
     try {
-      const res = await saveColdInwardDraft({ common, clients: clientSections }, draftId);
+      if (sharedDraft && onSaveSharedDraft) {
+        await onSaveSharedDraft({
+          common,
+          warehouseId: common.warehouseId,
+          clients: clientSections,
+          stackEntryMode: allocationMode,
+        });
+        toast.success('Draft changes saved.');
+        return;
+      }
+      const res = await saveColdInwardDraft({
+        common,
+        clients: clientSections,
+        stackEntryMode: allocationMode,
+      }, draftId);
       if (res.success) {
         toast.success('Draft saved successfully');
         onSuccess();
@@ -464,6 +397,12 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isExistingDraft = Boolean(sharedDraft || draftId);
+    const canSubmit = isExistingDraft ? canPost : (canAdd && canPost);
+    if (!canSubmit) {
+      toast.error('You do not have permission to post inward transactions.');
+      return;
+    }
     if (!common.warehouseId) {
       toast.error('Warehouse is required');
       return;
@@ -604,8 +543,31 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
 
     const submitData = async (isConfirmed = false) => {
       setLoading(true);
+      const transactionId = crypto.randomUUID();
+      const payload = {
+        common,
+        warehouseId: common.warehouseId,
+        clients: clientSections,
+        stackEntryMode: allocationMode,
+        confirmed: isConfirmed,
+      };
+      if (sharedDraft && onPostSharedDraft) {
+        try {
+          await onPostSharedDraft(payload);
+          toast.success('Inwards created successfully');
+          onSuccess();
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : 'Failed to submit this Draft.');
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
       try {
-        const res = await createColdInwardBulk({ common, warehouseId: common.warehouseId, clients: clientSections, confirmed: isConfirmed }, draftId);
+        const res = await createColdInwardBulk({
+          ...payload,
+          offlineTransactionId: transactionId,
+        }, draftId);
         if (res.success) {
           toast.success('Inwards created successfully');
           if (res.warning) {
@@ -630,8 +592,24 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
           setLoading(false);
         }
       } catch (err) {
-        toast.error('Something went wrong');
-        setLoading(false);
+        try {
+          const userId = session?.user?.id;
+          if (!userId) throw new Error('Offline authorization is unavailable for this account.');
+          await enqueueOfflineTransaction({
+            transactionId,
+            userId,
+            type: 'COLD_INWARD',
+            payload,
+            deviceId: getOfflineDeviceId(),
+            status: 'DRAFT',
+          });
+          toast.success('Inward saved on this device as a Draft. Submit it when ready.');
+          onSuccess();
+        } catch (queueError) {
+          console.error('Unable to queue the inward transaction offline:', queueError);
+          toast.error(queueError instanceof Error ? queueError.message : 'Unable to save offline transaction.');
+          setLoading(false);
+        }
       }
     };
 
@@ -864,7 +842,7 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
         const clientUnit = commodities.find(c => c._id === effectiveCommodityId)?.unit || 'KG';
 
         return (
-          <div key={client.id} className="p-6 border rounded-lg bg-white shadow-sm space-y-4">
+          <div key={client.id || client.clientId || `client-${cIdx}`} className="p-6 border rounded-lg bg-white shadow-sm space-y-4">
             <div className="flex justify-between items-center border-b pb-2">
               <h3 className="font-semibold text-lg text-indigo-700">Client: {clientDetails?.name}</h3>
               <Button type="button" variant="destructive" size="sm" onClick={() => removeClient(cIdx)}>
@@ -1106,7 +1084,7 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
                 const stackName = stackObj ? (stackObj.name || `Stack ${stackObj.stackNo}`) : (stack.stackNo ? `Stack ${stack.stackNo}` : '');
                 
                 return (
-                  <div key={stack.id} className="mb-3 p-3 bg-white border rounded-lg shadow-2xs space-y-2">
+                  <div key={stack.id || `${client.id || cIdx}-stack-${sIdx}`} className="mb-3 p-3 bg-white border rounded-lg shadow-2xs space-y-2">
                     {allocationMode === 'SCAN_QR' && (
                       <div className="flex flex-wrap items-center justify-between bg-indigo-50/90 p-2.5 rounded-md border border-indigo-200 mb-2 gap-2">
                         <div className="flex items-center gap-2">
@@ -1378,13 +1356,30 @@ export default function ColdInwardForm({ clients, commodities, warehouses, onSuc
         </div>
       </div>
 
-      <div className="flex justify-end gap-4 pt-4 border-t">
-        <Button type="button" variant="outline" onClick={handleSaveDraft} disabled={loading || clientSections.length === 0}>
-          Save Draft
-        </Button>
-        <Button type="submit" disabled={loading || clientSections.length === 0 || !isRemainingZero}>
-          {loading ? t('inward.saving') : t('inward.saveInward')}
-        </Button>
+      {sharedDraft?.status === 'CONFLICT' && (
+        <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-3 text-sm font-medium text-orange-900">
+          Resolve this Draft&apos;s Lot No. conflict before submitting it.
+        </p>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-4 pt-4 border-t">
+        {!sharedDraft && !draftId && canAdd && !canPost && (
+          <p className="text-xs text-amber-700 mr-auto">
+            Post permission is disabled. You can save as a Draft.
+          </p>
+        )}
+        {((sharedDraft || draftId) ? canEdit : canAdd) && (
+          <Button type="button" variant="outline" onClick={handleSaveDraft} disabled={loading || clientSections.length === 0}>
+            Save Draft
+          </Button>
+        )}
+        {((sharedDraft || draftId) ? canPost : (canAdd && canPost)) && (
+          <Button
+            type="submit"
+            disabled={loading || clientSections.length === 0 || !isRemainingZero || sharedDraft?.status === 'CONFLICT'}
+          >
+            {loading ? t('inward.saving') : sharedDraft ? 'Submit Draft' : t('inward.saveInward')}
+          </Button>
+        )}
       </div>
 
       <StackQRScannerModal

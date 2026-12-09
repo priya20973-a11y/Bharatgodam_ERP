@@ -575,11 +575,13 @@ export const en: Dictionary = {
     },
     actionsList: {
       view: 'View',
-      create: 'Create',
+      create: 'Add',
       edit: 'Edit',
       delete: 'Delete',
+      post: 'Post',
       print: 'Print',
-      approve: 'Approve'
+      approve: 'Approve',
+      resolve: 'Resolve'
     }
   }
 };

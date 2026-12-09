@@ -6,7 +6,18 @@ import ColdTransactionReport from './cold-transaction-report';
 import { Toaster, toast } from 'react-hot-toast';
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
 
-export default function ColdTransactionReportWrapper() {
+interface TransactionReportPermissions {
+  inwardEdit: boolean;
+  inwardDelete: boolean;
+  outwardEdit: boolean;
+  outwardDelete: boolean;
+}
+
+export default function ColdTransactionReportWrapper({
+  permissions,
+}: {
+  permissions?: TransactionReportPermissions;
+}) {
   const { t } = useColdTranslation();
   const [filterOptions, setFilterOptions] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -38,7 +49,7 @@ export default function ColdTransactionReportWrapper() {
         </p>
       </div>
       <Toaster />
-      <ColdTransactionReport filterOptions={filterOptions} />
+      <ColdTransactionReport filterOptions={filterOptions} permissions={permissions} />
     </>
   );
 }

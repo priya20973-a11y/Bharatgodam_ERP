@@ -3,12 +3,22 @@ import { getColdWarehouses } from '@/app/actions/cold-warehouse-actions';
 import { getClients } from '@/app/actions/client-actions';
 import { fetchColdCommodities } from '@/app/actions/cold-commodities';
 import ColdInwardWrapper from '@/components/features/inward/cold-inward-wrapper';
+import { requirePagePermission } from '@/lib/server-permissions';
+import { hasPermission } from '@/lib/permissions';
 
 export const metadata = {
   title: 'Cold Storage Inward Transactions | ERP',
 };
 
 export default async function ColdInwardsPage({ searchParams }: { searchParams: Promise<{ [key: string]: string | undefined }> | { [key: string]: string | undefined } }) {
+  const session = await requirePagePermission('inward');
+  const permissions = {
+    add: hasPermission(session, 'inward', 'create'),
+    edit: hasPermission(session, 'inward', 'edit'),
+    delete: hasPermission(session, 'inward', 'delete'),
+    post: hasPermission(session, 'inward', 'post'),
+    resolve: hasPermission(session, 'inward', 'resolve'),
+  };
   const resolvedSearchParams = await Promise.resolve(searchParams);
   const page = parseInt(resolvedSearchParams?.page || '1', 10) || 1;
   const limit = parseInt(resolvedSearchParams?.limit || '50', 10) || 50;
@@ -35,6 +45,7 @@ export default async function ColdInwardsPage({ searchParams }: { searchParams: 
         commodities={commodities} 
         warehouses={warehouses} 
         searchParams={resolvedSearchParams}
+        permissions={permissions}
       />
     </div>
   );

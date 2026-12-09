@@ -251,6 +251,16 @@ export default function InwardForm({ clients, commodities, warehouses, assayers 
     : commodities;
 
   useEffect(() => {
+    const availableWarehouses = warehouses.filter(
+      (warehouse) => warehouse && warehouse._id && warehouse.name &&
+        (warehouse.status === 'ACTIVE' || warehouse.status === 'FULL'),
+    );
+    if (availableWarehouses.length === 1 && !watchedValues.warehouseId) {
+      setValue('warehouseId', String(availableWarehouses[0]._id), { shouldValidate: true });
+    }
+  }, [setValue, warehouses, watchedValues.warehouseId]);
+
+  useEffect(() => {
     if (!watchedValues.clientId || !watchedValues.commodityId || !selectedClient?.commodityIds?.length) {
       return;
     }

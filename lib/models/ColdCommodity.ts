@@ -75,7 +75,6 @@ const ColdCommoditySchema: Schema = new Schema(
 ColdCommoditySchema.index({ userId: 1, name: 1, type: 1 }, { unique: true });
 ColdCommoditySchema.index({ userEmail: 1, name: 1, type: 1 });
 
-delete mongoose.models.ColdCommodity;
 const ColdCommodity: Model<IColdCommodity> =
   mongoose.models.ColdCommodity || mongoose.model<IColdCommodity>('ColdCommodity', ColdCommoditySchema);
 

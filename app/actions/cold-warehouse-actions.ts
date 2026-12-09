@@ -82,6 +82,7 @@ function validateUniqueFloorNames(
 export async function createColdWarehouse(data: {
   name: string;
   address: string;
+  warehouseDescription?: string;
   noOfChambers: number;
   noOfFloors: number;
   noOfStacks: number;
@@ -271,6 +272,7 @@ export async function updateColdWarehouse(id: string, data: Partial<{
   name: string;
   warehouseId?: string;
   address: string;
+  warehouseDescription?: string;
   referencePersons: any[];
   aadhaarNo: string;
   panNo: string;
@@ -342,6 +344,9 @@ export async function updateColdWarehouse(id: string, data: Partial<{
     // Only allow specific updates to avoid corrupting stack layouts/hierarchy
     if (data.name) warehouse.name = data.name;
     if (data.address) warehouse.address = data.address;
+    if (data.warehouseDescription !== undefined) {
+      warehouse.warehouseDescription = data.warehouseDescription.trim();
+    }
     if (data.referencePersons) warehouse.referencePersons = data.referencePersons as any;
     if (data.aadhaarNo !== undefined) warehouse.aadhaarNo = data.aadhaarNo;
     if (data.panNo !== undefined) warehouse.panNo = data.panNo;

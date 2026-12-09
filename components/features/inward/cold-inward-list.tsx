@@ -9,7 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { format } from "date-fns";
+import { format, formatDistanceToNow } from "date-fns";
 import { 
   Printer, 
   Download, 
@@ -20,13 +20,21 @@ import {
   Search,
   ArrowUp,
   ArrowDown,
-  X
+  X,
+  FileEdit,
+  Trash2,
+  RotateCw,
+  Loader2 as StatusSpinner,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
 import QrCodeModal from "./qr-code-modal";
 import { ensureInwardQrId } from "@/app/actions/cold-inward-actions";
 import { toast } from "react-hot-toast";
+import type { OfflineDraftSyncCounts, OfflineTransaction } from '@/lib/offline-db';
+import { getDuplicateLotConflictReason } from '@/lib/cold-inward-draft-domain';
+import type { ColdInwardConflictGroup } from './use-draft-sync';
+import ColdInwardConflictModal from './cold-inward-conflict-modal';
 
 interface ColdInwardListProps {
   inwards: any[];
@@ -40,6 +48,34 @@ interface ColdInwardListProps {
   onLimitChange?: (limit: number) => void;
   isLoading?: boolean;
   fetchFullDataset?: () => Promise<any[]>;
+  draftTransactions?: OfflineTransaction[];
+  syncCounts?: OfflineDraftSyncCounts;
+  conflictGroups?: ColdInwardConflictGroup[];
+  clients?: any[];
+  commodities?: any[];
+  warehouses?: any[];
+  online?: boolean;
+  userId?: string;
+  onEditDraft?: (draft: OfflineTransaction) => void;
+  onPostDraft?: (draft: OfflineTransaction) => void;
+  onDiscardDraft?: (draft: OfflineTransaction) => void;
+  onRetryDraft?: (draft: OfflineTransaction) => void;
+  onDraftsChanged?: () => void;
+  canEdit?: boolean;
+  canDelete?: boolean;
+  canPost?: boolean;
+  canResolve?: boolean;
+}
+
+type DashboardTab = 'ALL' | 'POSTED' | 'DRAFTS' | 'PENDING' | 'SYNCED' | 'CONFLICTS';
+
+interface DraftLineView {
+  transaction: OfflineTransaction;
+  lineIndex: number;
+  client: Record<string, any>;
+  common: Record<string, any>;
+  entry?: NonNullable<OfflineTransaction['lotEntries']>[number];
+  conflict?: ColdInwardConflictGroup;
 }
 
 export default function ColdInwardList({ 
@@ -48,7 +84,24 @@ export default function ColdInwardList({
   onPageChange, 
   onLimitChange, 
   isLoading,
-  fetchFullDataset
+  fetchFullDataset,
+  draftTransactions = [],
+  syncCounts,
+  conflictGroups = [],
+  clients = [],
+  commodities = [],
+  warehouses = [],
+  online = true,
+  userId = '',
+  onEditDraft,
+  onPostDraft,
+  onDiscardDraft,
+  onRetryDraft,
+  onDraftsChanged,
+  canEdit = true,
+  canDelete = true,
+  canPost = true,
+  canResolve = false,
 }: ColdInwardListProps) {
   const { t, formatNumber } = useColdTranslation();
 
@@ -65,6 +118,8 @@ export default function ColdInwardList({
 
   // Lot No search state
   const [lotSearchQuery, setLotSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<DashboardTab>('ALL');
+  const [selectedConflict, setSelectedConflict] = useState<ColdInwardConflictGroup | null>(null);
 
   const toggleDateSort = () => {
     setDateSortOrder(prev => (prev === 'desc' ? 'asc' : 'desc'));
@@ -111,6 +166,103 @@ export default function ColdInwardList({
       return dateSortOrder === 'asc' ? timeA - timeB : timeB - timeA;
     });
   }, [inwards, clientSearchQuery, lotSearchQuery, dateSortOrder]);
+
+  const draftLines = useMemo(() => draftTransactions.flatMap((transaction) => {
+    if (transaction.deleted || transaction.serverSubmitted) return [];
+    const payload = transaction.payload as Record<string, any>;
+    const common = payload.common && typeof payload.common === 'object' ? payload.common : {};
+    const clientLines = Array.isArray(payload.clients) ? payload.clients : [];
+    const lines = transaction.remotePendingOnly
+      ? [{}]
+      : clientLines.length > 0
+        ? clientLines
+        : [];
+    return lines.map((client: Record<string, any>, lineIndex: number) => ({
+      transaction,
+      lineIndex,
+      client,
+      common: { ...common, warehouseId: common.warehouseId || transaction.warehouseId },
+      entry: transaction.lotEntries?.find((entry) => entry.lineIndex === lineIndex),
+      conflict: conflictGroups.find((group) => group.members.some((member) =>
+        member.transactionId === transaction.transactionId && member.lineIndex === lineIndex,
+      )),
+    }));
+  }), [draftTransactions, conflictGroups]);
+
+  const filteredDraftLines = useMemo(() => draftLines.filter((line) => {
+    const clientName = line.entry?.clientName ||
+      clients.find((client) => String(client._id) === String(line.client.clientId))?.name || '';
+    const lotNo = String(line.client.lotNo || '').toLocaleLowerCase();
+    return (!clientSearchQuery.trim() || clientName.toLocaleLowerCase().includes(clientSearchQuery.trim().toLocaleLowerCase())) &&
+      (!lotSearchQuery.trim() || lotNo.includes(lotSearchQuery.trim().toLocaleLowerCase()));
+  }).sort((left, right) => {
+    const leftDate = new Date(left.transaction.createdAt).getTime();
+    const rightDate = new Date(right.transaction.createdAt).getTime();
+    return dateSortOrder === 'asc' ? leftDate - rightDate : rightDate - leftDate;
+  }), [draftLines, clients, clientSearchQuery, lotSearchQuery, dateSortOrder]);
+
+  const isConflictLine = (line: DraftLineView) =>
+    Boolean(line.conflict || line.entry?.conflictGroupId || line.transaction.serverStatus === 'CONFLICT');
+  const pendingTransactions = draftTransactions.filter((transaction) =>
+    !transaction.deleted &&
+    !transaction.serverSubmitted &&
+    transaction.status === 'DRAFT' &&
+    transaction.draftSyncState !== 'SYNCED',
+  );
+  const localDraftTransactionIds = new Set(draftLines
+    .filter((line) => !isConflictLine(line))
+    .map((line) => line.transaction.transactionId));
+  const localSyncedTransactionIds = new Set(draftTransactions
+    .filter((transaction) =>
+      !transaction.deleted &&
+      !transaction.serverSubmitted &&
+      transaction.status === 'DRAFT' &&
+      transaction.draftSyncState === 'SYNCED' &&
+      transaction.serverStatus !== 'CONFLICT',
+    )
+    .map((transaction) => transaction.transactionId));
+  const localAllTransactionIds = new Set(draftTransactions
+    .filter((transaction) => !transaction.deleted && !transaction.serverSubmitted)
+    .map((transaction) => transaction.transactionId));
+  const tabCounts = {
+    all: syncCounts?.all ?? localAllTransactionIds.size,
+    drafts: syncCounts?.drafts ?? localDraftTransactionIds.size,
+    pending: syncCounts?.pending ?? new Set(pendingTransactions.map((transaction) => transaction.transactionId)).size,
+    synced: syncCounts?.synced ?? localSyncedTransactionIds.size,
+    conflicts: syncCounts?.conflicts ?? new Set(conflictGroups.flatMap((group) =>
+      group.members.map((member) => member.transactionId),
+    )).size,
+  };
+  const visibleDraftLines = filteredDraftLines.filter((line) => {
+    const conflict = isConflictLine(line);
+    if (activeTab === 'DRAFTS') return !conflict;
+    if (activeTab === 'PENDING') return line.transaction.draftSyncState !== 'SYNCED';
+    if (activeTab === 'SYNCED') return line.transaction.draftSyncState === 'SYNCED' && !conflict;
+    if (activeTab === 'CONFLICTS') return conflict;
+    return true;
+  });
+  const showPosted = activeTab === 'ALL' || activeTab === 'POSTED';
+  const shownPosted = showPosted ? processedInwards : [];
+  const formatDevice = (deviceId?: string) =>
+    deviceId && deviceId !== 'unknown'
+      ? `Device ${deviceId.slice(-4).toUpperCase()}`
+      : 'another device';
+  const draftStatus = (line: DraftLineView) => {
+    if (isConflictLine(line)) return 'Duplicate Lot conflict';
+    if (line.transaction.draftSyncState === 'SYNCING') return 'Syncing';
+    if (line.transaction.draftSyncState === 'FAILED') return 'Sync failed';
+    if (line.transaction.remotePendingOnly) return 'Pending Sync';
+    if (line.transaction.draftSyncState !== 'SYNCED') return 'Saved on this device';
+    return 'Draft';
+  };
+  const draftBadgeStyle = (line: DraftLineView) => {
+    if (isConflictLine(line)) return 'bg-orange-900 text-white';
+    if (line.transaction.draftSyncState === 'SYNCING') return 'bg-blue-800 text-white';
+    if (line.transaction.draftSyncState === 'FAILED') return 'bg-red-800 text-white';
+    if (line.transaction.remotePendingOnly) return 'bg-orange-800 text-white';
+    if (line.transaction.draftSyncState !== 'SYNCED') return 'bg-orange-800 text-white';
+    return 'bg-yellow-700 text-white';
+  };
 
   const getFloorName = (warehouse: any, chamberName: any, floorNo: any) => {
     if (!warehouse || !warehouse.chambers) return floorNo ?? '-';
@@ -232,14 +384,43 @@ export default function ColdInwardList({
 
   return (
     <div className="space-y-4">
-      <div className="flex justify-end">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div role="tablist" aria-label="Inward transaction status" className="flex flex-wrap gap-2">
+          {([
+            { id: 'ALL', label: 'All', count: (pagination?.total ?? inwards.length) + tabCounts.all },
+            { id: 'POSTED', label: 'Posted', count: pagination?.total ?? inwards.length },
+            { id: 'DRAFTS', label: 'Drafts', count: tabCounts.drafts },
+            { id: 'PENDING', label: 'Pending Sync', count: tabCounts.pending },
+            { id: 'SYNCED', label: 'Synced', count: tabCounts.synced },
+            { id: 'CONFLICTS', label: 'Conflicts', count: tabCounts.conflicts },
+          ] as Array<{ id: DashboardTab; label: string; count: number }>).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`rounded-md border px-3 py-1.5 text-sm font-semibold transition-colors ${
+                activeTab === tab.id
+                  ? tab.id === 'CONFLICTS'
+                    ? 'border-orange-900 bg-orange-900 text-white'
+                    : 'border-slate-900 bg-slate-900 text-white'
+                  : tab.id === 'CONFLICTS'
+                    ? 'border-orange-900 bg-white text-orange-950 hover:bg-orange-50'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+              }`}
+            >
+              {tab.label} <span className="ml-1">{tab.count}</span>
+            </button>
+          ))}
+        </div>
         <Button onClick={exportCsv} variant="outline" size="sm" disabled={isExporting}>
           {isExporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
           {isExporting ? 'Exporting...' : 'Export CSV'}
         </Button>
       </div>
-      <div className="rounded-md border bg-white shadow-sm overflow-hidden">
-      <Table>
+      <div className="rounded-md border bg-white shadow-sm overflow-x-auto">
+      <Table className="min-w-[1400px]">
         <TableHeader>
           <TableRow className="bg-slate-50">
             <TableHead className="font-semibold whitespace-nowrap align-middle">
@@ -335,13 +516,14 @@ export default function ColdInwardList({
             <TableHead className="font-semibold align-middle">Grade</TableHead>
             <TableHead className="text-right font-semibold align-middle">{t('inward.quantityHeader')}</TableHead>
             <TableHead className="text-right font-semibold align-middle">{t('inward.bagsHeader')}</TableHead>
+            <TableHead className="font-semibold align-middle">Status</TableHead>
             <TableHead className="text-right font-semibold align-middle">{t('inward.actions')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {processedInwards.length === 0 ? (
+          {shownPosted.length === 0 && visibleDraftLines.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={12} className="h-24 text-center text-slate-500">
+              <TableCell colSpan={13} className="h-24 text-center text-slate-500">
                 {(clientSearchQuery || lotSearchQuery) ? (
                   <div className="flex flex-col items-center justify-center gap-2">
                     <p>
@@ -368,7 +550,8 @@ export default function ColdInwardList({
               </TableCell>
             </TableRow>
           ) : (
-            processedInwards.map((w) => {
+            <>
+            {shownPosted.map((w) => {
               const commodityDisplay = w.commodityId ? `${w.commodityId.name} (${w.commodityId.type})` : t('clients.unknown');
               return (
                 <TableRow key={w._id.toString()} className="hover:bg-slate-50/50 transition-colors">
@@ -405,6 +588,11 @@ export default function ColdInwardList({
                       <div className="text-xs text-slate-500 mt-0.5">L: {formatNumber(w.largeBag || 0)} | S: {formatNumber(w.smallBag || 0)}</div>
                     ) : null}
                   </TableCell>
+                  <TableCell>
+                    <span className="inline-flex rounded-full bg-emerald-800 px-2 py-1 text-xs font-semibold text-white">
+                      Posted
+                    </span>
+                  </TableCell>
                   <TableCell className="text-right">
                     <a 
                       href={`/api/cold/receipt/html?id=${w._id}&type=inward`} 
@@ -428,7 +616,175 @@ export default function ColdInwardList({
                   </TableCell>
                 </TableRow>
               );
-            })
+            })}
+            {(activeTab === 'ALL' || activeTab === 'CONFLICTS') && conflictGroups
+              .filter((group) => visibleDraftLines.some((line) => line.conflict?._id === group._id))
+              .map((group) => (
+                <TableRow key={`conflict-header-${group._id}`} className="bg-orange-100 border-l-4 border-orange-800">
+                  <TableCell colSpan={13} className="font-semibold text-orange-950">
+                    {getDuplicateLotConflictReason(
+                      group.lotNo,
+                      new Set(group.members.map((member) => member.transactionId)).size,
+                    )} · created offline on{' '}
+                    {[...new Set(group.members.map((member) => formatDevice(member.deviceId)))].join(' and ')}
+                  </TableCell>
+                </TableRow>
+              ))}
+            {visibleDraftLines.map((line) => {
+              const { transaction, client, common, entry, conflict, lineIndex } = line;
+              const conflictRow = isConflictLine(line);
+              const sourceClient = clients.find((candidate) =>
+                String(candidate._id) === String(client.clientId),
+              );
+              const commodityId = common.sameCommodity === true ? common.commodityId : client.commodityId;
+              const sourceCommodity = commodities.find((candidate) =>
+                String(candidate._id) === String(commodityId),
+              );
+              const warehouseId = common.warehouseId || (transaction.payload as Record<string, any>).warehouseId;
+              const sourceWarehouse = warehouses.find((candidate) =>
+                String(candidate._id) === String(warehouseId),
+              );
+              const stacks = Array.isArray(client.stacks) ? client.stacks : [];
+              const quantity = stacks.reduce((sum: number, stack: any) => sum + Number(stack.allocatedWeight || 0), 0);
+              const bags = stacks.reduce((sum: number, stack: any) => sum + Number(stack.allocatedBags || 0), 0);
+              const createdAt = new Date(transaction.createdAt);
+              const clientName = entry?.clientName || sourceClient?.name || '-';
+              const commodityName = entry?.commodity || sourceCommodity?.name || '-';
+              const warehouseName = entry?.warehouse || sourceWarehouse?.name || '-';
+              const deviceName = formatDevice(
+                transaction.draftSyncState === 'SYNCED'
+                  ? transaction.createdByDevice
+                  : transaction.deviceId,
+              );
+              const ago = Number.isNaN(createdAt.getTime())
+                ? 'recently'
+                : formatDistanceToNow(createdAt, { addSuffix: true });
+
+              return (
+                <TableRow
+                  key={`${transaction.transactionId}:${lineIndex}`}
+                  className={conflictRow
+                    ? 'bg-orange-50 border-l-4 border-orange-700'
+                    : 'bg-yellow-50 border-l-4 border-dashed border-yellow-700'}
+                >
+                  <TableCell className="text-slate-700">
+                    {Number.isNaN(createdAt.getTime()) ? '-' : format(createdAt, 'dd MMM yyyy')}
+                  </TableCell>
+                  <TableCell className="font-medium text-slate-950">
+                    {clientName}
+                    {client.farmerName && (
+                      <div className="text-xs font-normal text-slate-700 mt-0.5">Farmer: {client.farmerName}</div>
+                    )}
+                    <div className="text-xs font-normal text-slate-700 mt-0.5">
+                      {transaction.remotePendingOnly
+                        ? `Pending Sync · from ${deviceName} · payload awaits confirmation on that device`
+                        : `${conflictRow ? 'Lot conflict' : 'Draft'} · from ${deviceName} · ${ago}`}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-slate-800">
+                    {commodityName}{entry?.variety || sourceCommodity?.type ? ` (${entry?.variety || sourceCommodity?.type})` : ''}
+                  </TableCell>
+                  <TableCell className="font-semibold text-slate-950">{client.lotNo || '-'}</TableCell>
+                  <TableCell className="text-slate-800">{warehouseName}</TableCell>
+                  <TableCell className="text-right text-slate-800">
+                    {stacks.map((stack: any, index: number) => (
+                      <div key={index}>{String(stack.chamberName || stack.chamberNo || '-').replace(/^Chamber\s+/i, '')}</div>
+                    ))}
+                  </TableCell>
+                  <TableCell className="text-right text-slate-800">
+                    {stacks.map((stack: any, index: number) => (
+                      <div key={index}>{stack.floorNo ?? stack.floorName ?? '-'}</div>
+                    ))}
+                  </TableCell>
+                  <TableCell className="text-right text-slate-800">
+                    {stacks.map((stack: any, index: number) => (
+                      <div key={index}>{stack.stackNo ?? stack.stackName ?? '-'}</div>
+                    ))}
+                  </TableCell>
+                  <TableCell className="text-slate-800">{client.grade || '-'}</TableCell>
+                  <TableCell className="text-right font-medium text-slate-950">{formatNumber(quantity)} KG</TableCell>
+                  <TableCell className="text-right text-slate-800">{formatNumber(bags)}</TableCell>
+                  <TableCell>
+                    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-semibold ${draftBadgeStyle(line)}`}>
+                      {transaction.draftSyncState === 'SYNCING' && <StatusSpinner className="h-3 w-3 animate-spin" />}
+                      {draftStatus(line)}
+                    </span>
+                    {transaction.draftSyncError && (
+                      <p className="mt-1 max-w-48 text-xs text-red-900">{transaction.draftSyncError}</p>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex min-w-48 flex-wrap justify-end gap-1">
+                      {transaction.remotePendingOnly ? (
+                        <>
+                          <span className="max-w-56 text-xs text-slate-700">
+                            Confirm Draft Sync on the source device to load its details.
+                          </span>
+                          {canDelete && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onDiscardDraft?.(transaction)}
+                              aria-label={`Discard draft ${client.lotNo || ''}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                      {canResolve === true && conflictRow && conflict && (
+                        <Button size="sm" variant="outline" onClick={() => setSelectedConflict(conflict)}>
+                          Resolve
+                        </Button>
+                      )}
+                      {canEdit && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => onEditDraft?.(transaction)}
+                        >
+                          <FileEdit className="mr-1 h-3.5 w-3.5" /> Edit
+                        </Button>
+                      )}
+                      {canPost && !conflictRow && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!online || transaction.draftSyncState === 'SYNCING'}
+                          onClick={() => onPostDraft?.(transaction)}
+                        >
+                          Post
+                        </Button>
+                      )}
+                      {transaction.draftSyncState === 'FAILED' && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!online}
+                          onClick={() => onRetryDraft?.(transaction)}
+                        >
+                          <RotateCw className="mr-1 h-3.5 w-3.5" /> Retry
+                        </Button>
+                      )}
+                      {canDelete && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => onDiscardDraft?.(transaction)}
+                          aria-label={`Discard draft ${client.lotNo || ''}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                        </>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            </>
           )}
         </TableBody>
       </Table>
@@ -488,6 +844,14 @@ export default function ColdInwardList({
         onClose={() => setQrModalOpen(false)} 
         inwardData={selectedInward} 
         qrId={selectedQrId} 
+      />
+      <ColdInwardConflictModal
+        group={selectedConflict}
+        userId={userId}
+        online={online}
+        canResolve={canResolve}
+        onClose={() => setSelectedConflict(null)}
+        onResolved={() => onDraftsChanged?.()}
       />
     </div>
   );

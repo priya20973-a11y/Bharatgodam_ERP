@@ -30,7 +30,6 @@ import {
   LogOut
 } from 'lucide-react';
 import LogoutButton from '@/components/features/auth/logout-button';
-import { signOut } from 'next-auth/react';
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
 import type { Session } from 'next-auth';
 import { canViewMenu, PermissionModule } from '@/lib/permissions';
@@ -517,15 +516,7 @@ export default function ColdSidebar({ session }: SidebarProps) {
             <LogoutButton />
           ) : (
             <div className="relative group/logout flex justify-center">
-              <button
-                type="button"
-                onClick={() => signOut({ callbackUrl: '/' })}
-                className="flex items-center justify-center w-10 h-10 rounded-lg text-red-400 hover:text-red-300 hover:bg-slate-800 transition-colors cursor-pointer"
-                title="Sign Out"
-                aria-label="Sign Out"
-              >
-                <LogOut className="h-5 w-5" />
-              </button>
+              <LogoutButton iconOnly />
               <div className="pointer-events-none absolute left-full ml-3 top-1/2 -translate-y-1/2 z-50 hidden group-hover/logout:flex items-center">
                 <div className="bg-slate-800 text-red-300 text-xs font-semibold px-2.5 py-1.5 rounded-md shadow-xl border border-slate-700 whitespace-nowrap">
                   Sign Out

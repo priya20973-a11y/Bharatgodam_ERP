@@ -7,10 +7,18 @@ import bcrypt from 'bcryptjs';
 import { hasPermission } from '@/lib/permissions';
 import { logColdActivity } from '@/lib/cold-logger';
 
+function sanitizeStaffPermissions(permissions: any) {
+  if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) {
+    return {};
+  }
+  const { staff: _ignored, ...rest } = permissions;
+  return rest;
+}
+
 export async function getStaffList() {
   const session = await requireSession();
   
-  if (!hasPermission(session, 'staff', 'view')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'view')) {
     throw new Error('Unauthorized');
   }
 
@@ -35,7 +43,7 @@ export async function getStaffList() {
 export async function createStaff(data: any) {
   const session = await requireSession();
 
-  if (!hasPermission(session, 'staff', 'create')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'create')) {
     throw new Error('Unauthorized');
   }
 
@@ -58,7 +66,7 @@ export async function createStaff(data: any) {
     password: hashedPassword,
     phoneNumber: data.phoneNumber,
     status: 'ACTIVE',
-    permissions: data.permissions || {},
+    permissions: sanitizeStaffPermissions(data.permissions),
     assignedWarehouseIds: data.assignedWarehouseIds || [],
     createdAt: new Date(),
     updatedAt: new Date()
@@ -81,7 +89,7 @@ export async function createStaff(data: any) {
 export async function updateStaff(id: string, data: any) {
   const session = await requireSession();
 
-  if (!hasPermission(session, 'staff', 'edit')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'edit')) {
     throw new Error('Unauthorized');
   }
 
@@ -97,7 +105,7 @@ export async function updateStaff(id: string, data: any) {
   const updateData: any = {
     fullName: data.fullName,
     phoneNumber: data.phoneNumber,
-    permissions: data.permissions || {},
+    permissions: sanitizeStaffPermissions(data.permissions),
     assignedWarehouseIds: data.assignedWarehouseIds || [],
     updatedAt: new Date()
   };
@@ -131,7 +139,7 @@ export async function updateStaff(id: string, data: any) {
 export async function toggleStaffStatus(id: string, status: string) {
   const session = await requireSession();
 
-  if (!hasPermission(session, 'staff', 'edit')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'edit')) {
     throw new Error('Unauthorized');
   }
 
@@ -161,7 +169,7 @@ export async function toggleStaffStatus(id: string, status: string) {
 export async function deleteStaff(id: string) {
   const session = await requireSession();
 
-  if (!hasPermission(session, 'staff', 'delete')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'delete')) {
     throw new Error('Unauthorized');
   }
 
@@ -188,7 +196,7 @@ export async function deleteStaff(id: string) {
 export async function resetStaffPassword(id: string, newPassword: string) {
   const session = await requireSession();
 
-  if (!hasPermission(session, 'staff', 'edit')) {
+  if ((session.user as any).isStaff || !hasPermission(session, 'staff', 'edit')) {
     throw new Error('Unauthorized');
   }
 

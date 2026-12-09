@@ -192,6 +192,7 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
     branch: initialData?.bankDetails?.branch || '',
   });
   const [termsAndConditions, setTermsAndConditions] = useState(initialData?.termsAndConditions || '');
+  const [warehouseDescription, setWarehouseDescription] = useState(initialData?.warehouseDescription || '');
 
   const [receiptConfig, setReceiptConfig] = useState<any>(initialData?.receiptConfig || {
     inward: { numberingType: 'GLOBAL', prefix: '', startingNumber: 1, numberPadding: 4, suffix: '' },
@@ -429,6 +430,7 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
         bankDetails,
         warehouseLogo,
         termsAndConditions,
+        warehouseDescription,
         chambers: isEdit ? initialData.chambers.map((c: any, cIdx: number) => ({
           ...c,
           name: chamberCustomNames[cIdx + 1] && chamberCustomNames[cIdx + 1].trim() !== '' ? chamberCustomNames[cIdx + 1].trim() : formatChamberName(null, cIdx + 1),
@@ -603,6 +605,16 @@ export default function ColdWarehouseForm({ onSuccess, initialData, onCancel }: 
             value={formData.address} 
             onChange={(e) => setFormData({ ...formData, address: e.target.value })} 
             placeholder={t('warehouses.fullAddress')}
+          />
+        </div>
+        <div className="space-y-2 col-span-1 md:col-span-2">
+          <label className="text-sm font-medium">Warehouse Description (Optional)</label>
+          <textarea
+            rows={4}
+            value={warehouseDescription}
+            onChange={(e) => setWarehouseDescription(e.target.value)}
+            placeholder="Enter additional information about the warehouse"
+            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-indigo-500 font-sans"
           />
         </div>
         <div className="space-y-2">

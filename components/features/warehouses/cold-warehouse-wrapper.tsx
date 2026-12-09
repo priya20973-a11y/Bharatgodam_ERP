@@ -85,7 +85,7 @@ export default function ColdWarehouseWrapper({ initialColdWarehouses, isAdmin }:
       {(isAdding || editingWarehouse) && (
         <div className="mb-6">
           <ColdWarehouseForm 
-            key={editingWarehouse?._id || 'new'}
+            key={editingWarehouse?._id || 'add-cold-warehouse'}
             onSuccess={refreshData} 
             initialData={editingWarehouse} 
             onCancel={() => { setIsAdding(false); setEditingWarehouse(null); }}

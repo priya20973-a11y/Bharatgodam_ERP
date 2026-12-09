@@ -579,11 +579,13 @@ export const gu: Dictionary = {
     },
     actionsList: {
       view: 'જુઓ',
-      create: 'બનાવો',
+      create: 'ઉમેરો',
       edit: 'ફેરફાર',
       delete: 'ડીલીટ',
+      post: 'પોસ્ટ',
       print: 'પ્રિન્ટ',
-      approve: 'મંજૂરી'
+      approve: 'મંજૂરી',
+      resolve: 'ઉકેલો'
     }
   }
 };

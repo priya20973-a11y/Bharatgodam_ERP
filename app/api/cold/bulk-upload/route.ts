@@ -6,6 +6,7 @@ import ColdWarehouse from '@/lib/models/ColdWarehouse';
 import ColdInward from '@/lib/models/ColdInward';
 import connectToDatabase from '@/lib/mongoose';
 import { getTenantFilterForMongo, requireSession } from '@/lib/ownership';
+import { hasPermission } from '@/lib/permissions';
 import { logActivity } from '@/lib/cold-logger';
 
 interface BulkColdInwardRow {
@@ -199,6 +200,16 @@ async function parseCSV(text: string): Promise<BulkColdInwardRow[]> {
 export async function POST(request: NextRequest) {
   try {
     const session = await requireSession();
+    if (!hasPermission(session, 'inward', 'create') || !hasPermission(session, 'inward', 'post')) {
+      return NextResponse.json({
+        success: false,
+        totalRows: 0,
+        successCount: 0,
+        errorCount: 1,
+        errors: [{ row: 0, error: 'Forbidden: Insufficient permissions' }],
+        error: 'Forbidden: Insufficient permissions',
+      }, { status: 403 });
+    }
     await connectToDatabase();
     const tenantFilter = getTenantFilterForMongo(session) || {};
 

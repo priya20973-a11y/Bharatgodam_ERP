@@ -1,36 +1,57 @@
 'use client';
 
 import Image from 'next/image';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Mail, Lock, ArrowRight } from 'lucide-react';
 import { useRouter } from 'next/navigation'; // <-- Native Next.js Router
 import { signIn } from 'next-auth/react'; // <-- Import NextAuth signIn
+import { clearExplicitLogoutState } from '@/lib/offline-auth-state';
+import { useConnectivityStatus } from '@/components/providers/use-connectivity-status';
 
 export default function LoginForm() {
   const router = useRouter(); // <-- Initialize Router
+  const online = useConnectivityStatus();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [logoutStateError, setLogoutStateError] = useState<string>();
+
+  useEffect(() => {
+    const showLogoutStateError = () => {
+      setLogoutStateError(window.localStorage.getItem('bharatgodam-auth-logout-error') || undefined);
+    };
+    showLogoutStateError();
+    window.addEventListener('auth-state-changed', showLogoutStateError);
+    return () => window.removeEventListener('auth-state-changed', showLogoutStateError);
+  }, []);
 
   // REAL API Integration
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!online || !navigator.onLine) {
+      setLogoutStateError('Internet connection is required to sign in.');
+      return;
+    }
     setIsLoading(true);
 
     try {
-      // Handle Sign In with native redirect to avoid router fetch conflicts
+      // Complete the login locally only after NextAuth confirms credentials.
       const result = await signIn('credentials', {
-        redirect: true,
+        redirect: false,
         callbackUrl: '/dashboard',
         email,
         password,
       });
 
-      if (result?.error) {
-        alert(`Error: ${result.error}`);
+      if (!result?.ok || result.error) {
+        alert(`Error: ${result?.error || 'Authentication failed.'}`);
         setIsLoading(false);
+        return;
       }
-      // If successful, NextAuth will automatically redirect to /dashboard via window.location
+
+      await clearExplicitLogoutState();
+      window.localStorage.removeItem('bharatgodam-auth-logout-error');
+      window.location.assign(result.url || '/dashboard');
     } catch (error) {
       console.error('Authentication error:', error);
       alert('Network error. Please try again.');
@@ -63,6 +84,14 @@ export default function LoginForm() {
           <p className="mt-2 text-sm text-gray-600">
             Warehouse Management System v2.0
           </p>
+          {!online && (
+            <p role="alert" className="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              Internet connection is required to sign in.
+            </p>
+          )}
+          {logoutStateError && (
+            <p role="status" className="mt-3 text-sm text-amber-800">{logoutStateError}</p>
+          )}
         </div>
 
         {/* Auth Form */}
@@ -122,7 +151,7 @@ export default function LoginForm() {
           <div>
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || !online}
               className="group relative flex w-full justify-center rounded-lg border border-transparent bg-blue-600 py-3 px-4 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-all disabled:opacity-70 disabled:cursor-not-allowed"
             >
               <span className="absolute inset-y-0 left-0 flex items-center pl-3">

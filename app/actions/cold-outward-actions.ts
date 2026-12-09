@@ -5,6 +5,10 @@ import ColdOutward from '@/lib/models/ColdOutward';
 import ColdInward from '@/lib/models/ColdInward';
 import ColdTransfer from '@/lib/models/ColdTransfer';
 import ColdCommodity from '@/lib/models/ColdCommodity';
+import ColdWarehouse from '@/lib/models/ColdWarehouse';
+import Client from '@/lib/models/Client';
+import ColdStorageOfflineDraft from '@/lib/models/ColdStorageOfflineDraft';
+import ColdStorageOfflineDraftSyncState from '@/lib/models/ColdStorageOfflineDraftSyncState';
 import { generateReceiptNumber } from '@/lib/receipt-generator';
 import { revalidatePath } from 'next/cache';
 import { hasPermission } from '@/lib/permissions';
@@ -183,6 +187,9 @@ export async function getAvailableInwardsForClient(clientId: string, isWarehouse
   await connectToDatabase();
   const session = await requireSession();
   const tenantFilter = getTenantFilter(session);
+  ColdCommodity.init();
+  ColdWarehouse.init();
+  Client.init();
 
   const clientObjectId = new mongoose.Types.ObjectId(clientId);
   const inwardMatch = isWarehouse
@@ -470,7 +477,9 @@ export async function createColdOutward(data: any) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'outward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    if (!hasPermission(session, 'outward', 'create') || !hasPermission(session, 'outward', 'post')) {
+      throw new Error('Forbidden: Insufficient permissions');
+    }
     
     if (!data.truckNo || data.truckNo.trim() === '') {
       return { success: false, error: 'Cannot create outward: Truck Number is required.' };
@@ -663,7 +672,32 @@ export async function createBatchColdOutwards(payload: any) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'outward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    let isPostingExistingDraft = false;
+    if (payload.offlineTransactionId && typeof payload.offlineTransactionId === 'string') {
+      const [existingSharedDraft, existingSyncState] = await Promise.all([
+        ColdStorageOfflineDraft.exists({
+          _id: payload.offlineTransactionId,
+          userId: session.user.id,
+          type: 'COLD_OUTWARD',
+          status: { $in: ['DRAFT', 'CONFLICT'] },
+          isDeleted: { $ne: true },
+        }),
+        ColdStorageOfflineDraftSyncState.exists({
+          userId: session.user.id,
+          transactionId: payload.offlineTransactionId,
+          type: 'COLD_OUTWARD',
+          status: { $ne: 'DELETED' },
+        }),
+      ]);
+      isPostingExistingDraft = Boolean(existingSharedDraft || existingSyncState);
+    }
+
+    const canProceed = isPostingExistingDraft
+      ? hasPermission(session, 'outward', 'post')
+      : hasPermission(session, 'outward', 'create') && hasPermission(session, 'outward', 'post');
+    if (!canProceed) {
+      throw new Error('Forbidden: Insufficient permissions');
+    }
     
     if (!payload.truckNo || payload.truckNo.trim() === '') {
       return { success: false, error: 'Cannot create batch outward: Truck Number is required.' };
@@ -673,12 +707,40 @@ export async function createBatchColdOutwards(payload: any) {
       return { success: false, error: 'No items provided for batch.' };
     }
 
-    const batchId = new mongoose.Types.ObjectId().toString();
+    if (payload.offlineTransactionId) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(payload.offlineTransactionId)) {
+        return { success: false, error: 'Invalid offline transaction ID.' };
+      }
+      payload.items = payload.items.map((item: any, index: number) => ({
+        ...item,
+        offlineTransactionId: `${payload.offlineTransactionId}:${index}`,
+      }));
+      const existing = await ColdOutward.find({
+        offlineTransactionId: {
+          $in: payload.items.map((item: any) => item.offlineTransactionId),
+        },
+        ...getTenantFilter(session),
+      }).lean();
+      const existingIds = new Set(existing.map((item: any) => item.offlineTransactionId));
+      if (existingIds.size === payload.items.length) {
+        return { success: true, data: JSON.parse(JSON.stringify(existing)) };
+      }
+      payload.batchReceiptNumber = existing[0]?.receiptNumber;
+      payload.items = payload.items.filter(
+        (item: any) => !existingIds.has(item.offlineTransactionId),
+      );
+    }
+
+    const batchId = payload.offlineTransactionId || new mongoose.Types.ObjectId().toString();
     const createdOutwards = [];
 
     const firstItem = payload.items[0];
     const warehouseId = firstItem.warehouseId || payload.warehouseId;
-    const batchReceiptNumber = await generateReceiptNumber(warehouseId, 'outward', firstItem.chamberName || firstItem.chamberNo?.toString());
+    const batchReceiptNumber = payload.batchReceiptNumber || await generateReceiptNumber(
+      warehouseId,
+      'outward',
+      firstItem.chamberName || firstItem.chamberNo?.toString(),
+    );
 
     for (const item of payload.items) {
       if (!item.inwardId) {

@@ -20,7 +20,7 @@ export type PermissionModule =
   | 'bulkUpload'
   | 'receiptConfiguration';
 
-export type PermissionAction = 'view' | 'create' | 'edit' | 'delete' | 'print' | 'approve';
+export type PermissionAction = 'view' | 'create' | 'edit' | 'delete' | 'post' | 'print' | 'approve' | 'resolve';
 
 export function hasPermission(session: Session | null, module: PermissionModule, action: PermissionAction = 'view'): boolean {
   if (!session?.user) return false;
@@ -42,12 +42,12 @@ export function hasPermission(session: Session | null, module: PermissionModule,
     if (!permissions) return false;
 
     if (permissions[module]) {
-      return !!permissions[module][action];
+      return permissions[module][action] === true;
     }
 
     // Fallback for stockShifting to match ownershipTransfer permission
     if (module === 'stockShifting' && permissions.ownershipTransfer) {
-      return !!permissions.ownershipTransfer[action];
+      return permissions.ownershipTransfer[action] === true;
     }
 
     return false;

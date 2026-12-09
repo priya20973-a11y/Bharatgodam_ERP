@@ -2,6 +2,8 @@ import { getClients } from '@/app/actions/client-actions';
 import { fetchColdCommodities } from '@/app/actions/cold-commodities';
 import { getColdWarehouses } from '@/app/actions/cold-warehouse-actions';
 import { ColdBulkInwardUpload } from '@/components/features/inward/cold-bulk-upload';
+import { requirePagePermission } from '@/lib/server-permissions';
+import { hasPermission } from '@/lib/permissions';
 
 export const metadata = {
   title: 'Cold Storage Bulk Inward Upload | ERP',
@@ -9,6 +11,8 @@ export const metadata = {
 };
 
 export default async function ColdBulkUploadPage() {
+  const session = await requirePagePermission('inward');
+  const canUpload = hasPermission(session, 'inward', 'create') && hasPermission(session, 'inward', 'post');
   const [clients, commodities, warehouses] = await Promise.all([
     getClients(),
     fetchColdCommodities(),
@@ -29,6 +33,7 @@ export default async function ColdBulkUploadPage() {
           clients={clients}
           commodities={commodities}
           warehouses={warehouses}
+          canUpload={canUpload}
         />
       </div>
     </div>

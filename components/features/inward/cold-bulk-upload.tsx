@@ -20,10 +20,12 @@ export function ColdBulkInwardUpload({
   clients,
   commodities,
   warehouses,
+  canUpload = true,
 }: {
   clients: any[];
   commodities: any[];
   warehouses: any[];
+  canUpload?: boolean;
 }) {
   const [uploading, setUploading] = useState(false);
   const [result, setResult] = useState<BulkUploadResponse | null>(null);
@@ -60,6 +62,10 @@ export function ColdBulkInwardUpload({
   };
 
   const handleUpload = async () => {
+    if (!canUpload) {
+      toast.error('You do not have permission to bulk upload inward transactions.');
+      return;
+    }
     if (!selectedFile) {
       toast.error('Please select a CSV file');
       return;
@@ -144,16 +150,21 @@ export function ColdBulkInwardUpload({
           </div>
 
           <div className="space-y-3">
+            {!canUpload && (
+              <p className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                Both Inward Add and Post permissions are required to bulk upload inward transactions.
+              </p>
+            )}
             <label className="block text-sm font-medium text-slate-700">Select CSV File</label>
             <div className="flex items-center gap-3">
               <input
                 type="file"
                 accept=".csv"
                 onChange={handleFileChange}
-                disabled={uploading}
+                disabled={uploading || !canUpload}
                 className="flex-1 rounded-md border border-slate-300 px-3 py-2 text-sm"
               />
-              <Button onClick={handleUpload} disabled={!selectedFile || uploading} className="gap-2">
+              <Button onClick={handleUpload} disabled={!canUpload || !selectedFile || uploading} className="gap-2">
                 {uploading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />

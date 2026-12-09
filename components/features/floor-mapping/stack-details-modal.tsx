@@ -7,6 +7,8 @@ import { getStackDetails } from '@/app/actions/cold-stack-actions';
 import { Package, Users, Contact2, History, ArrowDownToLine, ArrowUpFromLine, Plus, Minus, Printer } from 'lucide-react';
 import Link from 'next/link';
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
+import { useSession } from 'next-auth/react';
+import { hasPermission } from '@/lib/permissions';
 
 interface StackDetailsModalProps {
   isOpen: boolean;
@@ -19,6 +21,9 @@ interface StackDetailsModalProps {
 
 export default function StackDetailsModal({ isOpen, onClose, warehouseId, chamberNo, floorNo, stackNo }: StackDetailsModalProps) {
   const { t } = useColdTranslation();
+  const { data: session } = useSession();
+  const canAddInward = hasPermission(session ?? null, 'inward', 'create');
+  const canAddOutward = hasPermission(session ?? null, 'outward', 'create');
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +78,7 @@ export default function StackDetailsModal({ isOpen, onClose, warehouseId, chambe
                   {t(`floorMapping.${data.status.toLowerCase()}`)}
                 </span>
                 
-                {data.status === 'Empty' && (
+                {data.status === 'Empty' && canAddInward && (
                   <Link href={`/cold/inward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
                     <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 font-bold">
                       <Plus className="w-4 h-4 mr-1" /> Add Inward
@@ -83,20 +88,24 @@ export default function StackDetailsModal({ isOpen, onClose, warehouseId, chambe
                 
                 {data.status === 'Partial' && (
                   <>
-                    <Link href={`/cold/inward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
-                      <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 font-bold">
-                        <Plus className="w-4 h-4 mr-1" /> Add Inward
-                      </Button>
-                    </Link>
-                    <Link href={`/cold/outward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
-                      <Button size="sm" className="bg-rose-600 hover:bg-rose-700 font-bold">
-                        <Minus className="w-4 h-4 mr-1" /> Add Outward
-                      </Button>
-                    </Link>
+                    {canAddInward && (
+                      <Link href={`/cold/inward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
+                        <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 font-bold">
+                          <Plus className="w-4 h-4 mr-1" /> Add Inward
+                        </Button>
+                      </Link>
+                    )}
+                    {canAddOutward && (
+                      <Link href={`/cold/outward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
+                        <Button size="sm" className="bg-rose-600 hover:bg-rose-700 font-bold">
+                          <Minus className="w-4 h-4 mr-1" /> Add Outward
+                        </Button>
+                      </Link>
+                    )}
                   </>
                 )}
 
-                {data.status === 'Full' && (
+                {data.status === 'Full' && canAddOutward && (
                   <Link href={`/cold/outward?action=add&warehouseId=${warehouseId}&chamberNo=${chamberNo}&floorNo=${floorNo}&stackNo=${stackNo}`}>
                     <Button size="sm" className="bg-rose-600 hover:bg-rose-700 font-bold">
                       <Minus className="w-4 h-4 mr-1" /> Add Outward

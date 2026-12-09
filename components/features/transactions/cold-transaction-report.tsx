@@ -19,15 +19,28 @@ import {
 import { toast } from 'react-hot-toast';
 import { deleteColdTransaction } from '@/app/actions/cold-transaction-report-actions';
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
+import { useSession } from 'next-auth/react';
+import { hasPermission } from '@/lib/permissions';
 import ColdEditTransactionModal from './cold-edit-transaction-modal';
 import { formatChamberDisplay, formatFloorDisplay } from '@/lib/utils/cold-naming';
 
 interface ColdTransactionReportProps {
   filterOptions: { clients: string[], warehouses: string[], chambers: string[], months: string[] };
+  permissions?: {
+    inwardEdit: boolean;
+    inwardDelete: boolean;
+    outwardEdit: boolean;
+    outwardDelete: boolean;
+  };
 }
 
-export default function ColdTransactionReport({ filterOptions }: ColdTransactionReportProps) {
+export default function ColdTransactionReport({ filterOptions, permissions }: ColdTransactionReportProps) {
     const { t, formatNumber } = useColdTranslation();
+  const { data: session } = useSession();
+  const canEditInward = permissions?.inwardEdit ?? hasPermission(session ?? null, 'inward', 'edit');
+  const canDeleteInward = permissions?.inwardDelete ?? hasPermission(session ?? null, 'inward', 'delete');
+  const canEditOutward = permissions?.outwardEdit ?? hasPermission(session ?? null, 'outward', 'edit');
+  const canDeleteOutward = permissions?.outwardDelete ?? hasPermission(session ?? null, 'outward', 'delete');
   const [transactions, setTransactions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [totalCount, setTotalCount] = useState(0);
@@ -136,6 +149,11 @@ export default function ColdTransactionReport({ filterOptions }: ColdTransaction
   const handleDelete = async (id: string | string[], type: string) => {
     if (type === 'OWNERSHIP TRANSFER') {
       toast.error('Cannot delete ownership transfers from this report.');
+      return;
+    }
+    const canDelete = type === 'INWARD' ? canDeleteInward : canDeleteOutward;
+    if (!canDelete) {
+      toast.error('You do not have permission to delete this transaction.');
       return;
     }
     if (!confirm(t('transactions.deleteConfirm'))) return;
@@ -563,7 +581,8 @@ export default function ColdTransactionReport({ filterOptions }: ColdTransaction
                     >
                       <Download className="h-4 w-4" />
                     </Button>
-                    {txn.type !== 'OWNERSHIP TRANSFER' && (
+                    {txn.type !== 'OWNERSHIP TRANSFER' &&
+                      (txn.type === 'INWARD' ? canEditInward : canEditOutward) && (
                       <Button 
                         variant="ghost" 
                         size="sm"
@@ -578,7 +597,8 @@ export default function ColdTransactionReport({ filterOptions }: ColdTransaction
                         <Edit className="h-4 w-4" />
                       </Button>
                     )}
-                    {txn.type !== 'OWNERSHIP TRANSFER' && (
+                    {txn.type !== 'OWNERSHIP TRANSFER' &&
+                      (txn.type === 'INWARD' ? canDeleteInward : canDeleteOutward) && (
                       <Button 
                         variant="ghost" 
                         size="sm"

@@ -47,6 +47,7 @@ export interface IColdWarehouse extends Document {
   warehouseId?: string;
   name: string;
   address: string;
+  warehouseDescription?: string;
   noOfChambers: number;
   noOfFloors: number;
   noOfStacks: number;
@@ -142,6 +143,7 @@ const ColdWarehouseSchema: Schema = new Schema(
     warehouseId: { type: String, required: false },
     name: { type: String, required: true },
     address: { type: String, required: true },
+    warehouseDescription: { type: String, required: false, default: '' },
     noOfChambers: { type: Number, required: true, min: 1 },
     noOfFloors: { type: Number, required: true, min: 1 },
     noOfStacks: { type: Number, required: true, min: 1 },

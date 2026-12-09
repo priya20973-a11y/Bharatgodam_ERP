@@ -231,6 +231,25 @@ export const authOptions: NextAuthOptions = {
           (session.user as any).isStaff = true;
           (session.user as any).permissions = token.permissions;
           (session.user as any).assignedWarehouseIds = token.assignedWarehouseIds;
+
+          if (token.staffId && ObjectId.isValid(String(token.staffId))) {
+            try {
+              const db = await getDb();
+              const staffDoc = await db.collection('users').findOne(
+                { _id: new ObjectId(String(token.staffId)) },
+                { projection: { permissions: 1, assignedWarehouseIds: 1, status: 1 } }
+              );
+              if (!staffDoc || staffDoc.status === 'INACTIVE') {
+                (session.user as any).permissions = {};
+                (session.user as any).assignedWarehouseIds = [];
+              } else {
+                (session.user as any).permissions = staffDoc.permissions || {};
+                (session.user as any).assignedWarehouseIds = staffDoc.assignedWarehouseIds || [];
+              }
+            } catch (err) {
+              console.error('Error refreshing staff permissions in session:', err);
+            }
+          }
         }
         
         if (token.role === 'WSP' && token.storagePlan !== 'COLD') {

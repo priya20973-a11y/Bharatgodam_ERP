@@ -6,6 +6,8 @@ import ColdWarehouse from '@/lib/models/ColdWarehouse';
 import ColdOutward from '@/lib/models/ColdOutward';
 import ColdCommodity from '@/lib/models/ColdCommodity';
 import ColdInwardDraft from '@/lib/models/ColdInwardDraft';
+import ColdStorageOfflineDraft from '@/lib/models/ColdStorageOfflineDraft';
+import ColdStorageOfflineDraftSyncState from '@/lib/models/ColdStorageOfflineDraftSyncState';
 import Client from '@/lib/models/Client';
 import ColdTransfer from '@/lib/models/ColdTransfer';
 import { generateReceiptNumber } from '@/lib/receipt-generator';
@@ -15,6 +17,7 @@ import { appendOwnership, getTenantFilter, requireSession, getWarehouseFilter } 
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 import { logColdActivity } from '@/lib/cold-logger';
+import { getSeasonKey, normalizeLotNo } from '@/lib/cold-inward-draft-domain';
 import { isSameColdStack, calculateRemainingInwardStock } from '@/lib/utils/cold-naming';
 
 export async function getColdInwards(options?: {
@@ -726,7 +729,9 @@ export async function createColdInward(data: any) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'inward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    if (!hasPermission(session, 'inward', 'create') || !hasPermission(session, 'inward', 'post')) {
+      throw new Error('Forbidden: Insufficient permissions');
+    }
     
     if (!data.truckNo || data.truckNo.trim() === '') {
       return { success: false, error: 'Truck Number is required.' };
@@ -797,6 +802,8 @@ export async function createColdInward(data: any) {
       receiptNumber: inwardReceiptNumber,
       qualityEntries: data.qualityEntries || [],
       date: data.date ? new Date(data.date) : new Date(),
+      seasonKey: getSeasonKey(data.date),
+      lotNoNormalized: normalizeLotNo(data.lotNo),
     }, session));
     
     await logColdActivity({
@@ -819,7 +826,9 @@ export async function saveColdInwardDraft(formData: any, draftId?: string) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'inward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    if (!hasPermission(session, 'inward', draftId ? 'edit' : 'create')) {
+      throw new Error('Forbidden: Insufficient permissions');
+    }
 
     if (draftId) {
       await ColdInwardDraft.findOneAndUpdate(
@@ -852,7 +861,7 @@ export async function deleteColdInwardDraft(draftId: string) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'inward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    if (!hasPermission(session, 'inward', 'delete')) throw new Error('Forbidden: Insufficient permissions');
 
     await ColdInwardDraft.findOneAndDelete({ _id: draftId, ...getTenantFilter(session) });
     return { success: true };
@@ -865,7 +874,57 @@ export async function createColdInwardBulk(data: any, draftId?: string) {
   await connectToDatabase();
   try {
     const session = await requireSession();
-    if (!hasPermission(session, 'inward', 'create')) throw new Error('Forbidden: Insufficient permissions');
+    let isPostingExistingDraft = false;
+    if (draftId) {
+      const existingDbDraft = await ColdInwardDraft.exists({ _id: draftId, ...getTenantFilter(session) });
+      isPostingExistingDraft = Boolean(existingDbDraft);
+    } else if (data.offlineTransactionId && typeof data.offlineTransactionId === 'string') {
+      const [existingSharedDraft, existingSyncState] = await Promise.all([
+        ColdStorageOfflineDraft.exists({
+          _id: data.offlineTransactionId,
+          userId: session.user.id,
+          type: 'COLD_INWARD',
+          status: { $in: ['DRAFT', 'CONFLICT'] },
+          isDeleted: { $ne: true },
+        }),
+        ColdStorageOfflineDraftSyncState.exists({
+          userId: session.user.id,
+          transactionId: data.offlineTransactionId,
+          type: 'COLD_INWARD',
+          status: { $ne: 'DELETED' },
+        }),
+      ]);
+      isPostingExistingDraft = Boolean(existingSharedDraft || existingSyncState);
+    }
+
+    const canProceed = isPostingExistingDraft
+      ? hasPermission(session, 'inward', 'post')
+      : hasPermission(session, 'inward', 'create') && hasPermission(session, 'inward', 'post');
+    if (!canProceed) {
+      throw new Error('Forbidden: Insufficient permissions');
+    }
+
+    if (data.offlineTransactionId) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.offlineTransactionId)) {
+        return { success: false, error: 'Invalid offline transaction ID.' };
+      }
+      const expectedIds = data.clients.map(
+        (_client: unknown, index: number) => `${data.offlineTransactionId}:${index}`,
+      );
+      const existing = await ColdInward.find({
+        offlineTransactionId: { $in: expectedIds },
+        ...getTenantFilter(session),
+      }).lean();
+      if (existing.length === expectedIds.length && expectedIds.length > 0) {
+        return { success: true, data: JSON.parse(JSON.stringify(existing)) };
+      }
+      if (existing.length > 0) {
+        return {
+          success: false,
+          error: 'This offline inward was only partially processed. Contact an administrator before retrying.',
+        };
+      }
+    }
     
     if (!data.common?.truckNo || data.common.truckNo.trim() === '') {
       return { success: false, error: 'Truck Number is required.' };
@@ -973,7 +1032,7 @@ export async function createColdInwardBulk(data: any, draftId?: string) {
       dbSession.startTransaction();
 
       // Now insert
-      for (const client of data.clients) {
+      for (const [clientIndex, client] of data.clients.entries()) {
         if (client.grade === '') {
           delete client.grade;
         }
@@ -1070,6 +1129,8 @@ export async function createColdInwardBulk(data: any, draftId?: string) {
           farmerName: client.farmerName,
           villageName: client.villageName,
           lotNo: client.lotNo,
+          lotNoNormalized: normalizeLotNo(client.lotNo),
+          seasonKey: getSeasonKey(data.common.date),
           largeBag: client.largeBag,
           smallBag: client.smallBag,
           farmerId: client.farmerId,
@@ -1091,6 +1152,9 @@ export async function createColdInwardBulk(data: any, draftId?: string) {
         
         const [inward] = await ColdInward.create([appendOwnership({
           ...inwardData,
+          offlineTransactionId: data.offlineTransactionId
+            ? `${data.offlineTransactionId}:${clientIndex}`
+            : undefined,
           receiptNumber: inwardReceiptNumber,
           date: data.common.date ? new Date(data.common.date) : new Date(),
         }, session)], { session: dbSession });

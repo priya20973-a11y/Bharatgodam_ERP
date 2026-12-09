@@ -345,7 +345,8 @@ export async function getColdTransactions(params: any = {}) {
 export async function deleteColdTransaction(id: string, type: 'INWARD' | 'OUTWARD') {
   await connectToDatabase();
   const session = await requireSession();
-  if (!hasPermission(session, 'reports', 'delete')) throw new Error('Forbidden: Insufficient permissions');
+  const modulePermission = type === 'INWARD' ? 'inward' : 'outward';
+  if (!hasPermission(session, modulePermission, 'delete')) throw new Error('Forbidden: Insufficient permissions');
   const tenantFilter = { ...getTenantFilter(session), ...getWarehouseFilter(session) };
 
   try {
@@ -438,6 +439,14 @@ export async function deleteColdTransaction(id: string, type: 'INWARD' | 'OUTWAR
 export async function getColdTransactionById(id: string, type: 'INWARD' | 'OUTWARD') {
   await connectToDatabase();
   const session = await requireSession();
+  const modulePermission = type === 'INWARD' ? 'inward' : 'outward';
+  if (
+    !hasPermission(session, modulePermission, 'edit') &&
+    !hasPermission(session, modulePermission, 'view') &&
+    !hasPermission(session, 'reports', 'view')
+  ) {
+    throw new Error('Forbidden: Insufficient permissions');
+  }
   const tenantFilter = { ...getTenantFilter(session), ...getWarehouseFilter(session) };
 
   let transaction;
@@ -471,7 +480,8 @@ export async function getColdTransactionById(id: string, type: 'INWARD' | 'OUTWA
 export async function updateColdTransaction(id: string, type: 'INWARD' | 'OUTWARD', data: any) {
   await connectToDatabase();
   const session = await requireSession();
-  if (!hasPermission(session, 'reports', 'edit')) throw new Error('Forbidden: Insufficient permissions');
+  const modulePermission = type === 'INWARD' ? 'inward' : 'outward';
+  if (!hasPermission(session, modulePermission, 'edit')) throw new Error('Forbidden: Insufficient permissions');
   const tenantFilter = { ...getTenantFilter(session), ...getWarehouseFilter(session) };
 
   try {

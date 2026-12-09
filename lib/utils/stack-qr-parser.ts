@@ -8,6 +8,7 @@ export interface ParsedStackQr {
 
 export interface InwardStackLocation {
   key: string;
+  legacyKey: string;
   chamberName: string;
   chamberNo?: number | string;
   floorNo: number | string;
@@ -91,7 +92,9 @@ export function getUniqueInwardStacks(inwardItem: any): InwardStackLocation[] {
     const fClean = cleanVal(fNo);
     const sClean = cleanVal(sNo);
 
-    const key = `${cClean}_${fClean}_${sClean}`;
+    const chamberIdentity = cleanVal(alloc.chamberNo ?? cName);
+    const key = `${chamberIdentity}_${fClean}_${sClean}`;
+    const legacyKey = `${cClean}_${fClean}_${sClean}`;
 
     if (!map.has(key)) {
       const displayChamber = (typeof cName === 'string' && cName.toLowerCase().startsWith('chamber')) ? cName : formatChamberName(null, cName);
@@ -100,6 +103,7 @@ export function getUniqueInwardStacks(inwardItem: any): InwardStackLocation[] {
 
       map.set(key, {
         key,
+        legacyKey,
         chamberName: String(cName),
         chamberNo: alloc.chamberNo,
         floorNo: fNo,
@@ -120,12 +124,11 @@ export function isSingleStackAllocMatch(scanned: ParsedStackQr, targetStack: Inw
 
   // Verify Warehouse if specified in scanned QR
   if (scanned.warehouseId && inwardWarehouse) {
+    const normalizeWarehouse = (value: unknown) => String(value ?? '').trim().toLowerCase();
     const wId = inwardWarehouse._id ? inwardWarehouse._id.toString() : inwardWarehouse.toString();
-    const wName = inwardWarehouse.name ? inwardWarehouse.name.toLowerCase() : '';
-    const wCode = inwardWarehouse.warehouseId ? inwardWarehouse.warehouseId.toLowerCase() : '';
-    const sW = scanned.warehouseId.toLowerCase();
-
-    const matchesWarehouse = (wId === scanned.warehouseId || wName === sW || wCode === sW);
+    const sW = normalizeWarehouse(scanned.warehouseId);
+    const matchesWarehouse = [wId, inwardWarehouse.name, inwardWarehouse.warehouseId]
+      .some(value => normalizeWarehouse(value) === sW);
     if (!matchesWarehouse) return false;
   }
 
@@ -133,13 +136,16 @@ export function isSingleStackAllocMatch(scanned: ParsedStackQr, targetStack: Inw
   const sFloor = cleanVal(scanned.floor);
   const sStack = cleanVal(scanned.stack);
 
-  const tChamber = cleanVal(targetStack.chamberName || targetStack.chamberNo);
-  const tFloor = cleanVal(targetStack.floorNo);
-  const tStack = cleanVal(targetStack.stackNo);
+  const matchesLocation = (scannedValue: string, rawScannedValue: string, candidates: unknown[]) =>
+    candidates.some(value => {
+      if (value === undefined || value === null || value === '') return false;
+      return scannedValue === cleanVal(value) ||
+        String(value).trim().toLowerCase() === rawScannedValue.trim().toLowerCase();
+    });
 
-  const chamberMatch = (sChamber === tChamber || String(targetStack.chamberName).toLowerCase() === String(scanned.chamber).toLowerCase());
-  const floorMatch = (sFloor === tFloor || String(targetStack.floorNo).toLowerCase() === String(scanned.floor).toLowerCase());
-  const stackMatch = (sStack === tStack || String(targetStack.stackNo).toLowerCase() === String(scanned.stack).toLowerCase());
+  const chamberMatch = matchesLocation(sChamber, scanned.chamber, [targetStack.chamberNo, targetStack.chamberName]);
+  const floorMatch = matchesLocation(sFloor, scanned.floor, [targetStack.floorNo]);
+  const stackMatch = matchesLocation(sStack, scanned.stack, [targetStack.stackNo]);
 
   return chamberMatch && floorMatch && stackMatch;
 }

@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import { getStaffList, createStaff, updateStaff, deleteStaff, toggleStaffStatus, resetStaffPassword } from '@/app/actions/cold-staff-actions';
 import { getColdWarehouses } from '@/app/actions/cold-warehouse-actions';
-import { Plus, Edit, Trash2, Key, UserCheck, UserX } from 'lucide-react';
+import { Plus, Edit, Trash2, Key, UserCheck, UserX, Shield } from 'lucide-react';
 import { PermissionModule } from '@/lib/permissions';
 import { useColdTranslation } from '@/components/providers/cold-language-provider';
 
@@ -26,7 +26,14 @@ const MODULES: { id: PermissionModule; key: string }[] = [
   { id: 'receiptConfiguration', key: 'receiptConfiguration' },
 ];
 
-const ACTIONS = ['view', 'create', 'edit', 'delete', 'print', 'approve'];
+const ACTIONS = ['view', 'create', 'edit', 'delete', 'post', 'print', 'approve', 'resolve'];
+
+const INWARD_OUTWARD_ACTION_LABELS: { key: 'create' | 'edit' | 'delete' | 'post'; label: string }[] = [
+  { key: 'create', label: 'Add' },
+  { key: 'edit', label: 'Edit' },
+  { key: 'delete', label: 'Delete' },
+  { key: 'post', label: 'Post' },
+];
 
 export default function StaffManagement() {
   const { t } = useColdTranslation();
@@ -192,27 +199,47 @@ export default function StaffManagement() {
             <tr>
               <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{t('staff.name')}</th>
               <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{t('staff.email')}</th>
+              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Inward / Outward Permissions</th>
               <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{t('staff.status')}</th>
               <th className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">{t('staff.actions')}</th>
             </tr>
           </thead>
           <tbody className="bg-white divide-y divide-gray-200">
             {staff.length === 0 && (
-              <tr><td colSpan={4} className="px-6 py-4 text-center text-gray-500">{t('staff.noStaffFound')}</td></tr>
+              <tr><td colSpan={5} className="px-6 py-4 text-center text-gray-500">{t('staff.noStaffFound')}</td></tr>
             )}
-            {staff.map((s) => (
+            {staff.map((s) => {
+              const inwardPerms = [
+                ...INWARD_OUTWARD_ACTION_LABELS.filter(a => s.permissions?.inward?.[a.key]).map(a => a.label),
+                ...(s.permissions?.inward?.resolve ? ['Resolve'] : []),
+              ];
+              const outwardPerms = INWARD_OUTWARD_ACTION_LABELS.filter(a => s.permissions?.outward?.[a.key]).map(a => a.label);
+              return (
               <tr key={s._id}>
                 <td className="px-6 py-4 whitespace-nowrap">
                   <div className="text-sm font-medium text-gray-900">{s.fullName}</div>
                   <div className="text-sm text-gray-500">{s.phoneNumber}</div>
                 </td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{s.email}</td>
+                <td className="px-6 py-4 text-xs text-gray-600 space-y-1">
+                  <div>
+                    <span className="font-semibold text-gray-800">Inward:</span>{' '}
+                    {inwardPerms.length > 0 ? inwardPerms.join(', ') : 'None'}
+                  </div>
+                  <div>
+                    <span className="font-semibold text-gray-800">Outward:</span>{' '}
+                    {outwardPerms.length > 0 ? outwardPerms.join(', ') : 'None'}
+                  </div>
+                </td>
                 <td className="px-6 py-4 whitespace-nowrap">
                   <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${s.status === 'ACTIVE' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}`}>
                     {s.status}
                   </span>
                 </td>
                 <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3">
+                  <button onClick={() => openEditModal(s)} className="text-blue-700 hover:text-blue-900" title="Manage Permissions">
+                    <Shield className="h-4 w-4 inline" />
+                  </button>
                   <button onClick={() => openEditModal(s)} className="text-indigo-600 hover:text-indigo-900" title="Edit">
                     <Edit className="h-4 w-4 inline" />
                   </button>
@@ -227,7 +254,8 @@ export default function StaffManagement() {
                   </button>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -235,7 +263,7 @@ export default function StaffManagement() {
       {/* Main Staff Form Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-lg w-full max-w-4xl max-h-[90vh] overflow-y-auto">
+          <div className="bg-white rounded-lg w-full max-w-5xl max-h-[90vh] overflow-y-auto">
             <div className="p-6">
               <h2 className="text-xl font-bold mb-4">{editingStaff ? t('staff.editStaff') : t('staff.addStaff')}</h2>
               <form onSubmit={handleSubmit} className="space-y-6">
@@ -284,16 +312,16 @@ export default function StaffManagement() {
                     <table className="min-w-full divide-y divide-gray-200">
                       <thead className="bg-gray-50">
                         <tr>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">{t('staff.module')}</th>
+                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">{t('staff.module')}</th>
                           {ACTIONS.map(act => (
-                            <th key={act} className="px-4 py-2 text-center text-xs font-medium text-gray-500 uppercase">{t(`staff.actionsList.${act}` as any)}</th>
+                            <th key={act} className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase">{t(`staff.actionsList.${act}` as any)}</th>
                           ))}
                         </tr>
                       </thead>
                       <tbody className="bg-white divide-y divide-gray-200">
                         {MODULES.map(mod => (
                           <tr key={mod.id}>
-                            <td className="px-4 py-2 text-sm font-medium text-gray-900">
+                            <td className="px-3 py-2 text-sm font-medium text-gray-900">
                               {(() => {
                                 const translated = t(`staff.modules.${mod.key}` as any);
                                 if (translated && !translated.startsWith('staff.modules.')) {
@@ -305,11 +333,26 @@ export default function StaffManagement() {
                               })()}
                             </td>
                             {ACTIONS.map(act => {
+                              if (act === 'post' && mod.id !== 'inward' && mod.id !== 'outward') {
+                                return (
+                                  <td key={act} className="px-3 py-2 text-center text-gray-300">
+                                    —
+                                  </td>
+                                );
+                              }
+                              if (act === 'resolve' && mod.id !== 'inward') {
+                                return (
+                                  <td key={act} className="px-3 py-2 text-center text-gray-300">
+                                    —
+                                  </td>
+                                );
+                              }
                               const isChecked = !!(formData.permissions[mod.id]?.[act]);
                               return (
-                                <td key={act} className="px-4 py-2 text-center">
+                                <td key={act} className="px-3 py-2 text-center">
                                   <input 
                                     type="checkbox" 
+                                    aria-label={`${mod.id} ${act}`}
                                     checked={isChecked}
                                     onChange={(e) => handlePermissionChange(mod.id, act, e.target.checked)}
                                     className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded"
