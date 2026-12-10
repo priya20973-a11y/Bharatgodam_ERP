@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { ObjectId } from 'mongodb';
 import { getDb } from '@/lib/mongodb';
 import { requireSession, getTenantFilterForMongo } from '@/lib/ownership';
-import { calculateLedger, sanitizeClientName, isMongoObjectId, sanitizeTransactionId, resolveTransactionReference } from '@/lib/ledger-engine';
+import { calculateLedger, sanitizeClientName, isMongoObjectId, sanitizeTransactionId, resolveTransactionReference, formatDateToString } from '@/lib/ledger-engine';
 
 function normalizeString(value: any) {
   return typeof value === 'string' ? value.trim() : String(value || '').trim();
@@ -10,13 +10,12 @@ function normalizeString(value: any) {
 
 function buildTransactionKey(tx: any) {
   return [
-    normalizeString(tx.date),
-    normalizeString(tx.direction),
-    normalizeString(tx.mt),
-    normalizeString(tx.clientName),
-    normalizeString(tx.clientId),
-    normalizeString(tx.commodityName),
-    normalizeString(tx.warehouseId),
+    formatDateToString(tx.date || ''),
+    normalizeString(tx.direction).toUpperCase(),
+    Number(tx.mt || 0).toFixed(4),
+    normalizeString(tx.clientId || tx.clientName).toUpperCase(),
+    normalizeString(tx.commodityName).toUpperCase(),
+    normalizeString(tx.warehouseId).toUpperCase(),
   ].join('|');
 }
 
@@ -130,11 +129,15 @@ export async function GET(req: Request) {
     };
 
     const commodityRates = new Map<string, number>();
+    const commodityNameById = new Map<string, string>();
     commodities.forEach((commodity: any) => {
       const key = normalizeCommodityName(commodity.name || commodity.commodityName);
       const rate = Number(commodity.ratePerMtPerDay ?? commodity.ratePerDayPerMT ?? commodity.ratePerMTPerDay ?? commodity.ratePerMTPerDay ?? 0);
       if (key && rate > 0) {
         commodityRates.set(key, rate);
+      }
+      if (commodity?._id) {
+        commodityNameById.set(commodity._id.toString(), commodity.name || commodity.commodityName || '');
       }
     });
 
@@ -225,11 +228,17 @@ export async function GET(req: Request) {
       }
 
       if (!matchedDoc) {
-        const txnDateStr = txn.date instanceof Date ? txn.date.toISOString().split('T')[0] : String(txn.date || '').split('T')[0];
+        const txnDateStr = formatDateToString(txn.date || '');
         const txnQty = Number(txn.quantityMT ?? txn.mt ?? 0);
+        const txnClient = txn.clientId?.toString?.() || '';
+        const txnComm = txn.commodityId?.toString?.() || '';
         matchedDoc = outwardDocList.find((o: any) => {
-          const oDateStr = o.date instanceof Date ? o.date.toISOString().split('T')[0] : String(o.date || '').split('T')[0];
+          const oDateStr = formatDateToString(o.date || '');
           const oQty = Number(o.quantityMT || 0);
+          const oClient = o.clientId?.toString?.() || '';
+          const oComm = o.commodityId?.toString?.() || '';
+          if (txnClient && oClient && txnClient !== oClient) return false;
+          if (txnComm && oComm && txnComm !== oComm) return false;
           return oDateStr === txnDateStr && Math.abs(oQty - txnQty) < 0.001;
         });
       }
@@ -277,22 +286,28 @@ export async function GET(req: Request) {
 
     const uniqueTransactions = new Map<string, any>();
     const addRecord = (record: any) => {
-      const resolvedCId = record.clientId?.toString?.() || record.accountId || '';
+      const dir = normalizeString(record.direction).toUpperCase();
+      if (dir !== 'INWARD' && dir !== 'OUTWARD') return;
+      const resolvedCId = record.clientId?.toString?.() || record.accountId?.toString?.() || '';
       const resolvedCName = resolveClientName(record);
-      const isOutward = record.direction === 'OUTWARD';
+      const isOutward = dir === 'OUTWARD';
       const bagsCount = isOutward ? resolveOutwardBags(record) : (record.bagsCount !== undefined ? Number(record.bagsCount) : (record.bags !== undefined && record.bags !== '' ? Number(record.bags) : undefined));
+      const resolvedCommodityName =
+        normalizeString(record.commodityName || record.commodity) ||
+        (record.commodityId ? commodityNameById.get(record.commodityId.toString()) || '' : '') ||
+        'Unknown Commodity';
 
       const normalized = {
         _id: record._id?.toString?.() || '',
         transactionId: resolveRecordTransactionId(record),
         receiptNumber: record.receiptNumber || undefined,
         gatePass: record.gatePass || '',
-        date: record.date,
-        direction: record.direction,
+        date: formatDateToString(record.date || ''),
+        direction: dir,
         mt: Number(record.mt ?? record.quantityMT ?? 0),
         clientId: resolvedCId,
         clientName: resolvedCName,
-        commodityName: record.commodityName || record.commodity || 'Unknown Commodity',
+        commodityName: resolvedCommodityName,
         warehouseId: record.warehouseId?.toString?.() || '',
         source: record.source || 'ledger',
         bagsCount: bagsCount,

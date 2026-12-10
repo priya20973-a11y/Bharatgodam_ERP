@@ -30,37 +30,26 @@ function numberToWords(num: number): string {
   return words.trim();
 }
 
-let cachedLogoDataUri: string | null = null;
-
 async function getLogoDataUri(logoUrl?: string): Promise<string> {
-  if (logoUrl && logoUrl.startsWith('data:')) {
-    return logoUrl;
+  const trimmedUrl = typeof logoUrl === 'string' ? logoUrl.trim() : '';
+  if (!trimmedUrl) {
+    return '';
   }
 
-  if (!logoUrl && cachedLogoDataUri) return cachedLogoDataUri;
-
-  const defaultLogoUrl = 'https://drive.google.com/uc?export=download&id=1wto5h8b-d-Cp6qJVnbaJWcCg_VBtWZrj';
-  const fetchUrl = logoUrl || defaultLogoUrl;
+  if (trimmedUrl.startsWith('data:')) {
+    return trimmedUrl;
+  }
 
   try {
-    const response = await fetch(fetchUrl);
+    const response = await fetch(trimmedUrl);
     if (!response.ok) {
       throw new Error(`Failed to download logo: ${response.status}`);
     }
     const contentType = response.headers.get('content-type') || 'image/png';
     const buffer = Buffer.from(await response.arrayBuffer());
-    const dataUri = `data:${contentType};base64,${buffer.toString('base64')}`;
-
-    if (!logoUrl) {
-      cachedLogoDataUri = dataUri;
-    }
-
-    return dataUri;
+    return `data:${contentType};base64,${buffer.toString('base64')}`;
   } catch (error) {
     console.error('Logo fetch failed:', error);
-    if (!logoUrl && cachedLogoDataUri) {
-      return cachedLogoDataUri;
-    }
     return '';
   }
 }

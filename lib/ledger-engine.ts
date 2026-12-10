@@ -4,6 +4,8 @@
  * Rent formula: ₹10 per day per MT
  */
 
+import { calculateStorageDays } from './storage-engine';
+
 export interface Transaction {
   _id: string;
   transactionId?: string;
@@ -39,6 +41,7 @@ export interface LedgerStep {
   daysDifference: number;
   quantityMT: number;
   commodity: string;
+  warehouseId?: string;
   inventoryBalances: { [commodity: string]: number };
   ratePerDayPerMT: number;
   rentAmount: number;
@@ -116,6 +119,8 @@ export interface StockSummaryBreakdownItem {
   warehouseId: string;
   warehouseName: string;
   commodityName: string;
+  clientId?: string;
+  clientName?: string;
   inward: StockMetric;
   outward: StockMetric;
   remaining: StockMetric;
@@ -288,11 +293,30 @@ export function formatDateToString(date: string | Date): string {
 }
 
 /**
- * Calculate days between two dates (inclusive of start, exclusive of end)
+ * Add days to a UTC Date object
+ */
+function addDaysUTC(date: Date, days: number): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + days));
+}
+
+/**
+ * Get the last day of the month in UTC for a given Date
+ */
+function getMonthEndUTC(date: Date): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0));
+}
+
+/**
+ * Calculate days between two dates using the exact same logic as the Invoice module
+ * (inclusive of both start and end dates via calculateStorageDays).
  */
 export function calculateDaysDifference(startDate: Date, endDate: Date): number {
-  const msPerDay = 24 * 60 * 60 * 1000;
-  return Math.ceil((endDate.getTime() - startDate.getTime()) / msPerDay);
+  const startUTC = new Date(Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate()));
+  const endUTC = new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate()));
+  if (endUTC.getTime() < startUTC.getTime()) {
+    return 0;
+  }
+  return calculateStorageDays(startUTC, endUTC, 'COMPLETED');
 }
 
 /**
@@ -316,10 +340,10 @@ export function normalizeCommodityName(value: string | undefined | null): string
 export function consolidateLedgerSteps(rawSteps: LedgerStep[]): LedgerStep[] {
   if (rawSteps.length === 0) return [];
 
-  // Group steps by commodity
+  // Group steps by warehouse + commodity
   const commodityGroups = new Map<string, LedgerStep[]>();
   for (const step of rawSteps) {
-    const key = normalizeCommodityName(step.commodity);
+    const key = `${step.warehouseId || ''}||${normalizeCommodityName(step.commodity)}`;
     if (!commodityGroups.has(key)) {
       commodityGroups.set(key, []);
     }
@@ -347,10 +371,12 @@ export function consolidateLedgerSteps(rawSteps: LedgerStep[]): LedgerStep[] {
       const prev = mergedForCommodity[mergedForCommodity.length - 1];
 
       // Check consolidation criteria:
-      // 1. Same commodity
+      // 1. Same commodity & warehouse
       const sameCommodity = normalizeCommodityName(prev.commodity) === normalizeCommodityName(current.commodity);
-      // 2. Consecutive dates: prev.endDate === current.startDate
-      const consecutive = prev.endDate === current.startDate;
+      const sameWarehouse = (prev.warehouseId || '') === (current.warehouseId || '');
+      // 2. Consecutive dates: day after prev.endDate === current.startDate (or prev.endDate === current.startDate)
+      const prevEndNextDay = formatDateToString(addDaysUTC(parseDate(prev.endDate), 1));
+      const consecutive = prevEndNextDay === current.startDate || prev.endDate === current.startDate;
       // 3. Same quantity (within floating point precision)
       const sameQuantity = Math.abs(Number(prev.quantityMT || 0) - Number(current.quantityMT || 0)) < 0.0001;
       // 4. Same rent rate
@@ -362,13 +388,13 @@ export function consolidateLedgerSteps(rawSteps: LedgerStep[]): LedgerStep[] {
       const currRef = current.transaction ? sanitizeTransactionId(current.transaction.transactionId || current.transaction.receiptNumber || current.transaction.gatePass, '') : '';
       const sameStockRef = !currRef || currRef === prevRef;
 
-      if (sameCommodity && consecutive && sameQuantity && sameRate && sameStockRef) {
+      if (sameCommodity && sameWarehouse && consecutive && sameQuantity && sameRate && sameStockRef) {
         // Consolidate current into prev:
         // - Earliest start date is prev.startDate (already set)
         // - Latest end date is current.endDate
         prev.endDate = current.endDate;
-        // Recalculate total Days and Rent Amount
-        prev.daysDifference = calculateDaysDifference(parseDate(prev.startDate), parseDate(current.endDate));
+        // Recalculate total Days and Rent Amount using Invoice module's calculateStorageDays
+        prev.daysDifference = calculateStorageDays(prev.startDate, current.endDate, 'ACTIVE');
         prev.rentAmount = roundCurrency(prev.quantityMT * prev.ratePerDayPerMT * prev.daysDifference);
         // Preserve inventory balances from the latest step
         if (current.inventoryBalances) {
@@ -414,31 +440,32 @@ export function consolidateLedgerSteps(rawSteps: LedgerStep[]): LedgerStep[] {
 export function calculateTotalDaysStored(steps: LedgerStep[]): number {
   if (steps.length === 0) return 0;
 
-  const intervals: { start: number; end: number }[] = steps
+  const intervals: { start: Date; end: Date }[] = steps
     .map((s) => ({
-      start: parseDate(s.startDate).getTime(),
-      end: parseDate(s.endDate).getTime(),
+      start: parseDate(s.startDate),
+      end: parseDate(s.endDate),
     }))
-    .filter((inv) => inv.end > inv.start);
+    .filter((inv) => inv.end.getTime() >= inv.start.getTime());
 
   if (intervals.length === 0) return 0;
 
-  intervals.sort((a, b) => a.start - b.start);
+  intervals.sort((a, b) => a.start.getTime() - b.start.getTime());
 
-  const merged: { start: number; end: number }[] = [intervals[0]];
+  const merged: { start: Date; end: Date }[] = [intervals[0]];
   for (let i = 1; i < intervals.length; i++) {
     const current = intervals[i];
     const prev = merged[merged.length - 1];
 
-    if (current.start <= prev.end) {
-      prev.end = Math.max(prev.end, current.end);
+    if (current.start.getTime() <= addDaysUTC(prev.end, 1).getTime()) {
+      if (current.end.getTime() > prev.end.getTime()) {
+        prev.end = current.end;
+      }
     } else {
       merged.push({ ...current });
     }
   }
 
-  const msPerDay = 24 * 60 * 60 * 1000;
-  return merged.reduce((total, inv) => total + Math.ceil((inv.end - inv.start) / msPerDay), 0);
+  return merged.reduce((total, inv) => total + calculateStorageDays(inv.start, inv.end, 'COMPLETED'), 0);
 }
 
 /**
@@ -515,7 +542,63 @@ export function calculateLedger(
   };
 
   const rawSteps: LedgerStep[] = [];
+  // Track inventory separately by warehouseId + commodityName
   const inventory = new Map<string, number>();
+
+  const getCommodityBalancesSnapshot = (): { [commodity: string]: number } => {
+    const balances: { [commodity: string]: number } = {};
+    for (const [invKey, qty] of inventory.entries()) {
+      const sepIdx = invKey.indexOf('||');
+      const commodityKey = sepIdx >= 0 ? invKey.slice(sepIdx + 2) : invKey;
+      balances[commodityKey] = (balances[commodityKey] || 0) + qty;
+    }
+    return balances;
+  };
+
+  const pushBucketSteps = (
+    cursorStart: Date,
+    intervalEnd: Date,
+    status: 'ACTIVE' | 'COMPLETED'
+  ) => {
+    let cursor = new Date(Date.UTC(cursorStart.getUTCFullYear(), cursorStart.getUTCMonth(), cursorStart.getUTCDate()));
+    const normalizedEnd = new Date(Date.UTC(intervalEnd.getUTCFullYear(), intervalEnd.getUTCMonth(), intervalEnd.getUTCDate()));
+
+    while (cursor <= normalizedEnd) {
+      const monthEnd = getMonthEndUTC(cursor);
+      const bucketEnd = monthEnd < normalizedEnd ? monthEnd : normalizedEnd;
+      const bucketDays = calculateStorageDays(cursor, bucketEnd, status);
+
+      const activeEntries = Array.from(inventory.entries()).filter(([_, qty]) => qty >= 1e-9);
+      const balancesSnapshot = getCommodityBalancesSnapshot();
+
+      for (const [invKey, qty] of activeEntries) {
+        const sepIdx = invKey.indexOf('||');
+        const warehouseId = sepIdx >= 0 ? invKey.slice(0, sepIdx) : '';
+        const commodityKey = sepIdx >= 0 ? invKey.slice(sepIdx + 2) : invKey;
+        const commodityRate = getRate(commodityKey);
+        const itemRent = roundCurrency(qty * commodityRate * bucketDays);
+        const displayName = commodityDisplayNames.get(commodityKey) || commodityKey;
+        const startStr = formatDateToString(cursor);
+        const txnPayload = getTransactionPayload(startStr, commodityKey);
+
+        rawSteps.push({
+          stepNo: 0,
+          startDate: startStr,
+          endDate: formatDateToString(bucketEnd),
+          daysDifference: bucketDays,
+          quantityMT: qty,
+          commodity: displayName,
+          warehouseId: warehouseId || undefined,
+          inventoryBalances: balancesSnapshot,
+          ratePerDayPerMT: commodityRate,
+          rentAmount: itemRent,
+          transaction: txnPayload,
+        });
+      }
+
+      cursor = addDaysUTC(bucketEnd, 1);
+    }
+  };
 
   // If no transactions, return empty ledger
   if (sortedTransactions.length === 0) {
@@ -538,107 +621,39 @@ export function calculateLedger(
     // Get the previous date (or today if first transaction)
     let previousDate: Date;
     if (i === 0) {
-      // For the first transaction, we assume storage started from transaction date
-      // But in practice, rent calculation starts from inward date to now
       previousDate = currentDate;
     } else {
       previousDate = parseDate(sortedTransactions[i - 1].date);
     }
 
-    // Calculate rent from previous date to current date
-    if (i > 0) {
-      // Split the interval between previousDate and currentDate into month-aligned buckets
-      let cursor = new Date(Date.UTC(previousDate.getUTCFullYear(), previousDate.getUTCMonth(), previousDate.getUTCDate()));
-      const normalizedEnd = new Date(Date.UTC(currentDate.getUTCFullYear(), currentDate.getUTCMonth(), currentDate.getUTCDate()));
-
-      while (cursor < normalizedEnd) {
-        const nextMonth = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
-        const bucketEnd = nextMonth < normalizedEnd ? nextMonth : normalizedEnd;
-        const bucketDays = calculateDaysDifference(cursor, bucketEnd);
-
-        // Option 2: Separate row for each active commodity with qty > 0 (excluding fully exhausted 0 MT stock)
-        const activeCommodities = Array.from(inventory.entries()).filter(([_, qty]) => qty >= 1e-9);
-
-        for (const [commodityKey, qty] of activeCommodities) {
-          const commodityRate = getRate(commodityKey);
-          const itemRent = roundCurrency(qty * commodityRate * bucketDays);
-          const displayName = commodityDisplayNames.get(commodityKey) || commodityKey;
-          const startStr = formatDateToString(cursor);
-          const txnPayload = getTransactionPayload(startStr, commodityKey);
-
-          rawSteps.push({
-            stepNo: 0,
-            startDate: startStr,
-            endDate: formatDateToString(bucketEnd),
-            daysDifference: bucketDays,
-            quantityMT: qty,
-            commodity: displayName,
-            inventoryBalances: Object.fromEntries(inventory),
-            ratePerDayPerMT: commodityRate,
-            rentAmount: itemRent,
-            transaction: txnPayload,
-          });
-        }
-
-        cursor = bucketEnd;
-      }
+    // Calculate rent from previousDate up to the day before currentDate (inclusive)
+    if (i > 0 && currentDate.getTime() > previousDate.getTime()) {
+      const intervalEnd = addDaysUTC(currentDate, -1);
+      pushBucketSteps(previousDate, intervalEnd, 'COMPLETED');
     }
 
-    // Update inventory after transaction
+    // Update inventory after transaction (grouped by warehouseId + commodity)
+    const warehouseKey = currentTxn.warehouseId ? String(currentTxn.warehouseId).trim() : '';
     const commodity = normalizeCommodityName(currentTxn.commodityName);
-    const currentQty = inventory.get(commodity) || 0;
+    const invKey = `${warehouseKey}||${commodity}`;
+    const currentQty = inventory.get(invKey) || 0;
     if (currentTxn.direction === 'INWARD') {
-      inventory.set(commodity, currentQty + currentTxn.mt);
+      inventory.set(invKey, currentQty + currentTxn.mt);
     } else {
       const nextQty = currentQty - currentTxn.mt;
-      inventory.set(commodity, nextQty < 1e-9 ? 0 : nextQty); // Prevent negative & floating point remnants
+      inventory.set(invKey, nextQty < 1e-9 ? 0 : nextQty); // Prevent negative & floating point remnants
     }
   }
 
-  // Final period: from last transaction to today's as-of date
+  // Final period: from last transaction to today's as-of date (inclusive, matching Invoice module)
   if (sortedTransactions.length > 0) {
     const lastTxnDate = parseDate(sortedTransactions[sortedTransactions.length - 1].date);
     const now = new Date();
     const asOfDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
-    const daysDiff = calculateDaysDifference(lastTxnDate, asOfDate);
     const totalQuantity = Array.from(inventory.values()).reduce((sum, qty) => sum + qty, 0);
-    if (daysDiff > 0 && totalQuantity >= 1e-9) {
-      // Split final period into month-aligned buckets to ensure each calendar month shows carried-forward rent
-      let cursor = new Date(Date.UTC(lastTxnDate.getUTCFullYear(), lastTxnDate.getUTCMonth(), lastTxnDate.getUTCDate()));
-      const normalizedEnd = new Date(Date.UTC(asOfDate.getUTCFullYear(), asOfDate.getUTCMonth(), asOfDate.getUTCDate()));
-
-      while (cursor < normalizedEnd) {
-        const nextMonth = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
-        const bucketEnd = nextMonth < normalizedEnd ? nextMonth : normalizedEnd;
-        const bucketDays = calculateDaysDifference(cursor, bucketEnd);
-
-        // Option 2: Separate row for each active commodity with qty > 0 (excluding fully exhausted 0 MT stock)
-        const activeCommodities = Array.from(inventory.entries()).filter(([_, qty]) => qty >= 1e-9);
-
-        for (const [commodityKey, qty] of activeCommodities) {
-          const commodityRate = getRate(commodityKey);
-          const itemRent = roundCurrency(qty * commodityRate * bucketDays);
-          const displayName = commodityDisplayNames.get(commodityKey) || commodityKey;
-          const startStr = formatDateToString(cursor);
-          const txnPayload = getTransactionPayload(startStr, commodityKey);
-
-          rawSteps.push({
-            stepNo: 0,
-            startDate: startStr,
-            endDate: formatDateToString(bucketEnd),
-            daysDifference: bucketDays,
-            quantityMT: qty,
-            commodity: displayName,
-            inventoryBalances: Object.fromEntries(inventory),
-            ratePerDayPerMT: commodityRate,
-            rentAmount: itemRent,
-            transaction: txnPayload,
-          });
-        }
-
-        cursor = bucketEnd;
-      }
+    if (lastTxnDate <= asOfDate && totalQuantity >= 1e-9) {
+      pushBucketSteps(lastTxnDate, asOfDate, 'ACTIVE');
     }
   }
 
@@ -716,18 +731,15 @@ export function exportLedgerAsCSV(summary: LedgerSummary): string {
 /**
  * Calculates remaining stock automatically from actual inward and outward transaction records:
  * Remaining Stock = Total Inward Stock − Total Outward Stock
- * Includes bags, MT, KG client-wise and warehouse-wise.
+ * Grouped by warehouse + commodity + client, with top-level totals derived directly from the breakdown.
  */
 export function calculateRemainingStock(transactions: Transaction[]): TotalRemainingStockSummary {
-  let totalInwardBags = 0;
-  let totalOutwardBags = 0;
-  let totalInwardMT = 0;
-  let totalOutwardMT = 0;
-
   const breakdownMap = new Map<string, {
     warehouseId: string;
     warehouseName: string;
     commodityName: string;
+    clientId?: string;
+    clientName: string;
     inwardBags: number;
     outwardBags: number;
     inwardMT: number;
@@ -737,15 +749,6 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
     transactionCount: number;
     lastTransactionDate?: string;
     receiptNumbers: Set<string>;
-  }>();
-
-  const warehouseMap = new Map<string, {
-    warehouseId: string;
-    warehouseName: string;
-    inwardBags: number;
-    outwardBags: number;
-    inwardMT: number;
-    outwardMT: number;
   }>();
 
   (transactions || []).forEach((txn) => {
@@ -758,17 +761,23 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
       : (txn.bags !== undefined && txn.bags !== null && txn.bags !== '' ? Number(txn.bags) : 0);
     const bags = Number.isFinite(rawBags) ? Math.max(0, rawBags) : 0;
 
-    const warehouseId = txn.warehouseId ? String(txn.warehouseId) : 'general';
+    const warehouseId = txn.warehouseId ? String(txn.warehouseId).trim() : 'general';
     const warehouseName = txn.warehouseName || (warehouseId === 'general' ? 'General Warehouse' : 'Warehouse');
-    const commodityName = txn.commodityName || 'General Commodity';
+    const commodityName = (txn.commodityName || 'General Commodity').trim();
+    const commodityKey = normalizeCommodityName(commodityName) || 'GENERAL COMMODITY';
+    const clientId = (txn as any).clientId ? String((txn as any).clientId).trim() : '';
+    const clientName = sanitizeClientName(txn.clientName, 'Unknown Client');
+    const clientKey = (clientId || clientName).toUpperCase();
 
-    const groupKey = `${warehouseId}|${commodityName}`;
+    const groupKey = `${warehouseId}|${commodityKey}|${clientKey}`;
 
     if (!breakdownMap.has(groupKey)) {
       breakdownMap.set(groupKey, {
         warehouseId,
         warehouseName,
         commodityName,
+        clientId: clientId || undefined,
+        clientName,
         inwardBags: 0,
         outwardBags: 0,
         inwardMT: 0,
@@ -781,24 +790,13 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
       });
     }
 
-    if (!warehouseMap.has(warehouseId)) {
-      warehouseMap.set(warehouseId, {
-        warehouseId,
-        warehouseName,
-        inwardBags: 0,
-        outwardBags: 0,
-        inwardMT: 0,
-        outwardMT: 0,
-      });
-    }
-
     const item = breakdownMap.get(groupKey)!;
-    const wh = warehouseMap.get(warehouseId)!;
 
     item.transactionCount += 1;
     if (txn.date) {
-      if (!item.lastTransactionDate || txn.date > item.lastTransactionDate) {
-        item.lastTransactionDate = txn.date;
+      const dStr = formatDateToString(txn.date);
+      if (!item.lastTransactionDate || dStr > item.lastTransactionDate) {
+        item.lastTransactionDate = dStr;
       }
     }
 
@@ -808,28 +806,15 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
     }
 
     if (direction === 'INWARD') {
-      totalInwardBags += bags;
-      totalInwardMT += mt;
       item.inwardBags += bags;
       item.inwardMT += mt;
       item.receiptCount += 1;
-      wh.inwardBags += bags;
-      wh.inwardMT += mt;
     } else {
-      totalOutwardBags += bags;
-      totalOutwardMT += mt;
       item.outwardBags += bags;
       item.outwardMT += mt;
       item.outwardCount += 1;
-      wh.outwardBags += bags;
-      wh.outwardMT += mt;
     }
   });
-
-  const remainingBags = totalInwardBags - totalOutwardBags;
-  const rawRemainingMT = totalInwardMT - totalOutwardMT;
-  const remainingMT = Math.abs(rawRemainingMT) < 1e-9 ? 0 : Number(rawRemainingMT.toFixed(4));
-  const remainingKG = Number((remainingMT * 1000).toFixed(2));
 
   const breakdown: StockSummaryBreakdownItem[] = Array.from(breakdownMap.values()).map((item) => {
     const remBags = item.inwardBags - item.outwardBags;
@@ -843,6 +828,8 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
       warehouseId: item.warehouseId,
       warehouseName: item.warehouseName,
       commodityName: item.commodityName,
+      clientId: item.clientId,
+      clientName: item.clientName,
       inward: {
         bags: item.inwardBags,
         weightMT: inMT,
@@ -866,6 +853,37 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
     };
   }).sort((a, b) => a.warehouseName.localeCompare(b.warehouseName) || a.commodityName.localeCompare(b.commodityName));
 
+  // Derive warehouse summaries directly from breakdown items
+  const warehouseMap = new Map<string, {
+    warehouseId: string;
+    warehouseName: string;
+    inwardBags: number;
+    outwardBags: number;
+    inwardMT: number;
+    outwardMT: number;
+    commodityBreakdown: StockSummaryBreakdownItem[];
+  }>();
+
+  breakdown.forEach((item) => {
+    if (!warehouseMap.has(item.warehouseId)) {
+      warehouseMap.set(item.warehouseId, {
+        warehouseId: item.warehouseId,
+        warehouseName: item.warehouseName,
+        inwardBags: 0,
+        outwardBags: 0,
+        inwardMT: 0,
+        outwardMT: 0,
+        commodityBreakdown: [],
+      });
+    }
+    const wh = warehouseMap.get(item.warehouseId)!;
+    wh.inwardBags += item.inward.bags;
+    wh.outwardBags += item.outward.bags;
+    wh.inwardMT += item.inward.weightMT;
+    wh.outwardMT += item.outward.weightMT;
+    wh.commodityBreakdown.push(item);
+  });
+
   const warehouseSummaries: WarehouseStockSummary[] = Array.from(warehouseMap.values()).map((wh) => {
     const remBags = wh.inwardBags - wh.outwardBags;
     const rawWhRemMT = wh.inwardMT - wh.outwardMT;
@@ -873,8 +891,6 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
     const remKG = Number((remMT * 1000).toFixed(2));
     const inMT = Number(wh.inwardMT.toFixed(4));
     const outMT = Number(wh.outwardMT.toFixed(4));
-
-    const commodityBreakdown = breakdown.filter((b) => b.warehouseId === wh.warehouseId);
 
     return {
       warehouseId: wh.warehouseId,
@@ -894,10 +910,19 @@ export function calculateRemainingStock(transactions: Transaction[]): TotalRemai
         weightMT: remMT,
         weightKG: remKG,
       },
-      commodityBreakdown,
+      commodityBreakdown: wh.commodityBreakdown,
     };
   }).sort((a, b) => a.warehouseName.localeCompare(b.warehouseName));
 
+  // Derive top-level totals directly from breakdown items so totals always match breakdown
+  const totalInwardBags = breakdown.reduce((sum, item) => sum + item.inward.bags, 0);
+  const totalOutwardBags = breakdown.reduce((sum, item) => sum + item.outward.bags, 0);
+  const totalInwardMT = breakdown.reduce((sum, item) => sum + item.inward.weightMT, 0);
+  const totalOutwardMT = breakdown.reduce((sum, item) => sum + item.outward.weightMT, 0);
+  const remainingBags = totalInwardBags - totalOutwardBags;
+  const rawRemainingMT = totalInwardMT - totalOutwardMT;
+  const remainingMT = Math.abs(rawRemainingMT) < 1e-9 ? 0 : Number(rawRemainingMT.toFixed(4));
+  const remainingKG = Number((remainingMT * 1000).toFixed(2));
   const inMT = Number(totalInwardMT.toFixed(4));
   const outMT = Number(totalOutwardMT.toFixed(4));
 
